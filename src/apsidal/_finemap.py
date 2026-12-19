@@ -366,7 +366,7 @@ def _corruption_estep(
     z_eff = z.copy()
     ur_cur = ur.copy()
     repaired = np.zeros(p, dtype=bool)
-    max_repairs = max(1, min(p // 5, 60))
+    max_repairs = max(1, p // 5)
 
     # Require genuine LD tagging (1 / (p_diag * sigma2) < 0.7) to repair
     tagged = (p_diag * max(1.0, sigma2)) > 1.4
@@ -554,11 +554,12 @@ def _clean_z_bayesian(
     z_c1, fp1, op1, _ = _corruption_estep(spec, z, uz_raw, s2_0, sr_0, 0.0)
     uz_c1 = spec.U.T @ z_c1
 
-    # Optional second sequential pass continuing from z_c1 if repairing reduced robust noise
+    # Evaluate a second sequential pass whenever pass 1 modified at least one entry;
+    # exact-Jacobian log_BF below selects strictly between pass 1 and pass 2.
     cands = [(z_c1, fp1, op1, uz_c1, sr_0, s2_0)]
-    s2_1, _, _ = _estimate_noise_params(lam, uz_c1 * uz_c1, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
-    sr_1 = _estimate_robust_s_loo(spec, uz_c1, s2_1)
-    if (s2_1 < 0.85 * s2_0 or sr_1 < 0.8 * sr_0) and float(np.max(np.abs(z_c1 - z))) > 1e-8:
+    if float(np.max(np.abs(z_c1 - z))) > 1e-8:
+        s2_1, _, _ = _estimate_noise_params(lam, uz_c1 * uz_c1, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
+        sr_1 = _estimate_robust_s_loo(spec, uz_c1, s2_1)
         z_c2, _, _, _ = _corruption_estep(spec, z_c1, uz_c1, s2_1, sr_1, 0.0)
         uz_c2 = spec.U.T @ z_c2
         # Score original z against final repaired field z_c2

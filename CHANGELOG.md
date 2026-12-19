@@ -2,6 +2,21 @@
 
 All notable changes to APSIDAL are documented in this file.
 
+## [0.2.1] - 2026-12-19
+
+### Changed
+- **Removed 5 unnecessary constants/caps (`C3` constant canonicalization; see [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md)):**
+  - Removed the `8`-component cap (`comps[:8]`) in `_coloc.py`, eliminating a cliff where a shared causal variant ranked 9th+ was dropped (`12`-signal colocalization sharing the weakest 12th signal rose from `1/9` to `9/9`).
+  - Removed the `0.05` re-clean probability gate in `_coloc.py`; `_clean_for_coloc` now applies `_clean_z_bayesian` unconditionally for `p > 1` and non-zero `z` to match `finemap` BMA output.
+  - Removed the `0.85` / `0.80` pass-2 repair trigger in `_finemap.py`; pass 2 now runs whenever pass 1 modifies at least one entry (`max |z_c1 - z| > 1e-8`), with exact-Jacobian `log_BF` selecting the better candidate (and skipping wasted estimation on clean loci).
+  - Removed the hardcoded `60`-step repair ceiling in `_finemap.py` (`max(1, p // 5)` scales cleanly with locus size `p`).
+- **Branch-free residual overlap probe (`_coloc.py`):** Replaced the `L == 0` zero-default signal energy in `_estimate_rho_overlap` with `e_fit + sigmoid(lbf_probe - log(1 + m_eff)) * E_probe[||b||^2] / s2_p` evaluated on the residual `r = z - R beta_mean` for every `L >= 0`, using a uniform prior and robust marginal scale `s2_p = max(sigma^2, median(r^2) / _CHI2_1_MEDIAN)` (zero new constants). Resolves the single remaining empty-fit out-of-sample case on `dev_odd` (`S7d_oos` AUROC `0.978 -> 1.000`, `H4` TPR `0.900 -> 1.000`, `max |rho_hat| 0.781 -> 0.190`).
+- **Updated real-LD 1000G benchmarks (`8` CPU threads):** `dev_odd` passes (`0.64212`, `S7d_oos` `1.000 / 0.100 FPR`), `blind_even` passes and improves (`0.62980 -> 0.63155`, `OOS` AUPRC `0.168 -> 0.178`, `OOS` power `0.456 -> 0.463`), and `blind_v2` `OOS` AUPRC ticks up (`0.1905 -> 0.1909`) with all coverages, null FPRs (`0/300` synthetic, `0/117` real), and real GWAS metrics unchanged.
+
+### Added
+- [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md) classifying every Python AST numeric literal (`305`), C++ literal, and small-integer algorithmic literal with empirical perturbation results.
+- 4 regression tests covering empty-fit strong-OOS attenuation, unconditional BMA re-cleaning, zero-prior probe invariance, uncapped `> 8`-component colocalization, and inflated overlapped null retention (`31` tests total).
+
 ## [0.2.0] - 2026-12-19
 
 ### Changed

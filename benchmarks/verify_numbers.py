@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify structural and numerical integrity of APSIDAL v0.2.0 benchmarks/numbers.json.
+"""Verify structural and numerical integrity of APSIDAL v0.2.1 benchmarks/numbers.json.
 
 This script checks the packaged provenance JSON for non-finite values, schema
 fields, and invariant counts. Re-running the full benchmark suite from scratch
@@ -27,7 +27,7 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.2.0"
+    assert data["version"] == "0.2.1"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
     assert data["blind_v2"]["n_cases"] == 1073

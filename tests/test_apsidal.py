@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.2.0"
+    assert apsidal.__version__ == "0.2.1"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -528,3 +528,108 @@ def test_rho_overlap_finite_ref_null():
         e2 = 0.5 * e1 + math.sqrt(0.75) * (L0 @ rng.normal(size=p))
         vals.append(apsidal.coloc(e1, e2, R).rho_overlap)
     assert float(np.mean(vals)) > 0.35
+
+
+def test_rho_overlap_empty_fit_strong_oos_attenuated():
+    """Regression: when both fits return L=0 on a strong OOS shared signal, rho_overlap stays low."""
+    from dataclasses import replace
+
+    rng = np.random.default_rng(7)
+    p = 200
+    R_ar = _ar1(p, 0.90)
+    R_dr = _ar1(p, 0.40)
+    L_ar = np.linalg.cholesky(R_ar)
+    L_dr = np.linalg.cholesky(R_dr)
+    G = rng.normal(size=(80, p)) @ L_dr.T
+    Rr = np.corrcoef(G, rowvar=False)
+    Rr = 0.5 * (Rr + Rr.T)
+    np.fill_diagonal(Rr, 1.0)
+    z1 = 22.0 * R_ar[:, 100] + L_ar @ rng.normal(size=p)
+    z2 = 18.0 * R_ar[:, 100] + L_ar @ rng.normal(size=p)
+    f0_1 = replace(apsidal.finemap(np.zeros(p), Rr), sigma2=12.0, s_mismatch=0.25)
+    f0_2 = replace(apsidal.finemap(np.zeros(p), Rr), sigma2=10.0, s_mismatch=0.25)
+    cr = apsidal.coloc(z1, z2, Rr, fit1=f0_1, fit2=f0_2)
+    assert abs(cr.rho_overlap) < 0.25
+    # Verify exact allele-recoding invariance on the empty-fit probe path
+    sgn = rng.choice([-1.0, 1.0], size=p)
+    cr_f = apsidal.coloc(sgn * z1, sgn * z2, Rr * np.outer(sgn, sgn), fit1=f0_1, fit2=f0_2)
+    assert abs(cr.rho_overlap - cr_f.rho_overlap) < 1e-12
+    # Pure null with same empty fits still preserves true overlap=0.5
+    e1 = L_dr @ rng.normal(size=p)
+    e2 = 0.5 * e1 + math.sqrt(0.75) * (L_dr @ rng.normal(size=p))
+    fn1 = replace(f0_1, sigma2=1.0, s_mismatch=0.05)
+    fn2 = replace(f0_2, sigma2=1.0, s_mismatch=0.05)
+    assert apsidal.coloc(e1, e2, Rr, fit1=fn1, fit2=fn2).rho_overlap > 0.30
+
+
+def test_coloc_unconditional_bma_clean_and_zero_prior_probe():
+    """Verify _clean_for_coloc invokes _clean_z_bayesian unconditionally for p > 1 and
+    the residual overlap probe is not blinded by zero prior weight on the peak."""
+    from dataclasses import replace
+    from apsidal import _coloc
+
+    rng = np.random.default_rng(19)
+    p = 80
+    R = _ar1(p, 0.85)
+    z = 12.0 * R[:, 20] + np.linalg.cholesky(R) @ rng.normal(size=p)
+    assert apsidal.coloc(np.zeros(p), np.zeros(p), R).rho_overlap == 0.0
+
+    # Spy on _clean_z_bayesian with flip_prob=0.02 (< old 0.05 gate): fails on pre-change code
+    calls = {"n": 0}
+    orig = _coloc._clean_z_bayesian
+    def spy(*a, **k):
+        calls["n"] += 1
+        return orig(*a, **k)
+    _coloc._clean_z_bayesian = spy
+    try:
+        f = apsidal.finemap(z, R)
+        fp_tiny = np.zeros(p)
+        fp_tiny[0] = 0.02
+        f_tiny = replace(f, flip_prob=fp_tiny, outlier_prob=np.zeros(p))
+        cr = apsidal.coloc(z, z, R, fit1=f_tiny, fit2=f_tiny, backend="numpy")
+        assert calls["n"] == 2
+        assert math.isfinite(cr.pp_h4) and cr.pp_h4 > 0.9
+    finally:
+        _coloc._clean_z_bayesian = orig
+
+    # Zero prior weight on the peak must give the exact same rho_overlap as uniform prior (uniform probe)
+    z_hi = 22.0 * R[:, 20] + np.linalg.cholesky(R) @ rng.normal(size=p)
+    pw = np.ones(p, dtype=np.float64)
+    pw[15:26] = 0.0
+    pw /= np.sum(pw)
+    f0_u = replace(apsidal.finemap(np.zeros(p), R), sigma2=10.0, s_mismatch=0.25)
+    f0_z = replace(f0_u, prior_weights=pw)
+    cr_u = apsidal.coloc(z_hi, z_hi, R, fit1=f0_u, fit2=f0_u)
+    cr_z = apsidal.coloc(z_hi, z_hi, R, fit1=f0_z, fit2=f0_z)
+    assert abs(cr_z.rho_overlap - cr_u.rho_overlap) < 1e-12
+    assert abs(cr_z.rho_overlap) < 0.25
+
+
+def test_coloc_uncapped_above_eight_components():
+    """Regression (M2): coloc detects a shared causal variant even when it is the 12th weakest signal."""
+    rng = np.random.default_rng(314)
+    p = 600
+    R = _ar1(p, 0.70)
+    L = np.linalg.cholesky(R)
+    locs = list(range(20, 580, 46))[:12]
+    z1 = L @ rng.normal(size=p)
+    for idx, c in enumerate(locs):
+        amp = 16.0 - 0.6 * idx  # 12th signal is weakest (~9.4)
+        z1 += amp * R[:, c]
+    z2 = 12.0 * R[:, locs[11]] + L @ rng.normal(size=p)
+    cr = apsidal.coloc(z1, z2, R)
+    assert cr.pp_h4 > 0.9
+
+
+def test_coloc_inflated_overlap_null_no_collapse():
+    """Regression (B1): robust median residual scale prevents inflated overlapped null collapse."""
+    rng = np.random.default_rng(808)
+    p = 200
+    R = _ar1(p, 0.80)
+    L = np.linalg.cholesky(R)
+    rhos = []
+    for _ in range(15):
+        e1 = 2.0 * (L @ rng.normal(size=p))
+        e2 = 0.5 * e1 + math.sqrt(0.75) * 2.0 * (L @ rng.normal(size=p))
+        rhos.append(apsidal.coloc(e1, e2, R).rho_overlap)
+    assert float(np.mean(rhos)) > 0.35

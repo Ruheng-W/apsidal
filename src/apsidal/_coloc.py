@@ -9,6 +9,7 @@ from scipy.stats import norm, rankdata
 
 from . import _native
 from ._finemap import (
+    _CHI2_1_MEDIAN,
     _clean_z_bayesian,
     _ser_step,
     _solve_single_locus,
@@ -17,6 +18,7 @@ from ._spectral import (
     SpectralLD,
     logsumexp_1d,
     prepare_spectral_ld,
+    sigmoid,
     softmax_1d,
     spectral_variance,
     validate_optional_n,
@@ -65,7 +67,7 @@ def _estimate_rho_overlap(
     mismatch fraction and eb_t = E[||b_t||^2] / sigma2_t is the dimensionless posterior signal
     energy (0 on nulls; invariant under z -> c * z). Uses odd symmetrized signed van der Waerden
     normal scores so the estimate is invariant to eigenvector sign flips and allele recoding,
-    with smooth mode weights 1 / (1 + wm_{tk} * eb_t) and global noise-to-total attenuation
+    with smooth mode weights 1 / (1 + wm_{tk} * eb_t) and conservative global attenuation
     1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
     """
     U, lam = spec.U, spec.lam
@@ -88,8 +90,24 @@ def _estimate_rho_overlap(
 
     # Dimensionless posterior signal energy E[||b_t||^2] / sigma2_t (0 on nulls; scale-invariant)
     # times isotropic LD-mismatch fraction wm_{tk} (0 on matched LD; scale-invariant).
-    eb1 = float(np.sum(fit1.alpha * fit1.mu2)) / s2_1 if fit1.alpha.shape[0] > 0 else 0.0
-    eb2 = float(np.sum(fit2.alpha * fit2.mu2)) / s2_2 if fit2.alpha.shape[0] > 0 else 0.0
+    lo_p = math.log(1.0 + max(1.0, spec.m_eff))
+
+    lp_unif = np.full(z1.shape[0], -math.log(z1.shape[0]), dtype=np.float64)
+
+    def _signal_energy(r_v: np.ndarray, fit: FineMapResult, s2_v: float) -> float:
+        # Branch-free dimensionless signal energy: fitted posterior E[||b||^2] / sigma^2 plus
+        # a marginal SER probe on the residual r = z - R beta_mean using robust marginal scale
+        # max(sigma^2, median(r^2) / _CHI2_1_MEDIAN) and uniform prior over variants.
+        e_fit = float(np.sum(fit.alpha * fit.mu2)) / s2_v if fit.alpha.shape[0] > 0 else 0.0
+        s2_p = max(s2_v, float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN)
+        a_p = np.full(r_v.shape[0], 1.0 / s2_p, dtype=np.float64)
+        al_p, _, mu2_p, _, lm_p, v_p = _ser_step(a_p, r_v * a_p, lp_unif, use_native=False)
+        if v_p <= 0.0:
+            return e_fit
+        return e_fit + sigmoid(lm_p - lo_p) * float(np.sum(al_p * mu2_p)) / s2_p
+
+    eb1 = _signal_energy(r1, fit1, s2_1)
+    eb2 = _signal_energy(r2, fit2, s2_2)
     wm1 = np.clip((s2_1 * s_1) / d1[pos], 0.0, 1.0)
     wm2 = np.clip((s2_2 * s_2) / d2[pos], 0.0, 1.0)
     w = (1.0 / (1.0 + wm1 * eb1)) * (1.0 / (1.0 + wm2 * eb2))
@@ -105,7 +123,7 @@ def _estimate_rho_overlap(
     den = math.sqrt(max(1e-24, float(np.sum(wn * q1 * q1) * np.sum(wn * q2 * q2))))
     rho_raw = float(np.clip(float(np.sum(wn * q1 * q2)) / den, -0.95, 0.95))
 
-    # Smooth James-Stein positive-part shrinkage times exact noise-to-total attenuation
+    # Smooth James-Stein positive-part shrinkage times conservative noise-to-total attenuation
     # 1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
     fid = 1.0 / math.sqrt((1.0 + float(np.mean(wm1)) * eb1) * (1.0 + float(np.mean(wm2)) * eb2))
     js = max(0.0, 1.0 - 1.0 / max(sw * rho_raw * rho_raw, 1e-12))
@@ -254,12 +272,11 @@ def _pair_lbfs_overlap_marginal(
 def _clean_for_coloc(
     z: np.ndarray,
     spec: SpectralLD,
-    fit: FineMapResult,
     use_native: bool,
     n_threads: int,
 ) -> np.ndarray:
-    """Return BMA-repaired z when fit flagged localized flips/outliers, else exact z."""
-    if float(np.max(fit.flip_prob)) + float(np.max(fit.outlier_prob)) < 0.05:
+    """Return BMA-repaired z matching finemap (exact z for trivial p <= 1 or all-zero z)."""
+    if z.shape[0] <= 1 or not np.any(z):
         return z
     uz = spec.U.T @ z
     z_eff, _, _, _, _, _ = _clean_z_bayesian(spec, z, uz, use_native=use_native, n_threads=n_threads)
@@ -282,7 +299,7 @@ def _extract_conditional_marginal_comps(
     isolates each secondary signal cleanly with exact posterior-variance propagation.
     """
     p = z.shape[0]
-    zc = _clean_for_coloc(z, spec, fit, use_native, n_threads)
+    zc = _clean_for_coloc(z, spec, use_native, n_threads)
 
     L = fit.alpha.shape[0]
     comps: list[tuple[np.ndarray, float, np.ndarray, np.ndarray]] = []
@@ -319,9 +336,6 @@ def _extract_conditional_marginal_comps(
         lv0 = 0.5 * (-math.log1p(vl) + (zc * zc) * (vl / (1.0 + vl)))
         comps.append((lv0, vl, zc, a0))
 
-    if len(comps) > 8:
-        comps.sort(key=lambda t: -float(np.max(t[0])))
-        comps = comps[:8]
     return comps
 
 
