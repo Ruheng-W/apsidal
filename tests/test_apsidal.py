@@ -1,0 +1,421 @@
+"""Comprehensive unit, contract, invariance, and parity tests for APSIDAL."""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import apsidal
+from apsidal import _finemap, _native, _reference, _spectral
+
+FORBIDDEN_KNOBS = {
+    "l", "max_l", "l_max", "n_effects", "max_causal", "max_causals", "k", "max_k",
+    "s", "s_init", "s_mismatch", "sigma", "sigma2", "residual_variance",
+    "tau", "tau2", "tau_inf", "lambda", "lambda_", "lam", "ridge", "penalty",
+    "alpha", "fdr", "p1", "p2", "p12", "p0", "p3", "p4", "priors", "prior_weights",
+    "min_abs_corr", "min_purity", "purity", "z_thresh", "threshold",
+    "kappa", "temp", "temperature", "prior_var", "refine", "null_weight",
+}
+
+
+def _ar1(p: int, rho: float) -> np.ndarray:
+    idx = np.arange(p)
+    R = rho ** np.abs(idx[:, None] - idx[None, :])
+    return 0.5 * (R + R.T)
+
+
+def test_version_and_zero_tuning_knobs():
+    assert apsidal.__version__ == "0.1.0"
+    for fname in (
+        "finemap", "finemap_batch", "finemap_multi_ancestry",
+        "coloc", "coloc_batch", "coloc_multi", "link_genes",
+    ):
+        fn = getattr(apsidal, fname)
+        assert callable(fn)
+        sig = inspect.signature(fn)
+        for pname, param in sig.parameters.items():
+            assert param.kind not in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            )
+            assert pname.lower() not in FORBIDDEN_KNOBS, f"{fname} exposes knob {pname}"
+
+
+@pytest.mark.parametrize(
+    "z,R",
+    [
+        (np.array([np.nan, 0.0]), np.eye(2)),
+        (np.array([np.inf, 0.0]), np.eye(2)),
+        (np.array([1.0, 2.0]), np.array([[1.0, np.nan], [np.nan, 1.0]])),
+        (np.array([1.0, 2.0]), np.eye(3)),
+        (np.array([1.0, 2.0]), np.ones((2, 3))),
+        (np.array([]), np.zeros((0, 0))),
+    ],
+)
+def test_invalid_inputs_raise(z, R):
+    with pytest.raises(ValueError):
+        apsidal.finemap(z, R)
+
+
+def test_nonfinite_annotations_raise():
+    R = np.eye(5)
+    z = np.array([8.0, 0.0, 0.0, 0.0, 0.0])
+    A = np.zeros((5, 2))
+    A[0, 1] = np.nan
+    with pytest.raises(ValueError):
+        apsidal.finemap(z, R, annotations=A)
+    with pytest.raises(ValueError):
+        apsidal.finemap_batch([{"z": z, "R": R, "annotations": A}])
+
+
+def test_small_extreme_and_collinear():
+    r1 = apsidal.finemap(np.array([9.0]), np.array([[1.0]]), n=50_000)
+    assert r1.pip.shape == (1,) and r1.pip[0] > 0.9
+    json.dumps(r1.diagnostics, allow_nan=False)
+
+    r0 = apsidal.finemap(np.array([0.0, 1e-25]), np.eye(2), n=50_000)
+    assert len(r0.credible_sets) == 0 and np.all(np.isfinite(r0.pip))
+
+    R5 = 0.5 * np.ones((5, 5)) + 0.5 * np.eye(5)
+    rh = apsidal.finemap(R5[:, 0] * 180.0, R5, n=1_300_000)
+    assert np.all(np.isfinite(rh.pip)) and np.all((rh.pip >= 0) & (rh.pip <= 1))
+
+    Rc = np.eye(8)
+    Rc[0, 1] = Rc[1, 0] = 1.0
+    zc = np.array([12.0, 12.0, 0.1, -0.2, 0.0, 0.3, -0.1, 0.2])
+    rc = apsidal.finemap(zc, Rc, n=50_000)
+    assert abs(float(rc.pip[0] - rc.pip[1])) < 1e-6
+    assert float(rc.pip[0] + rc.pip[1]) > 0.9
+
+
+def test_no_mutation_determinism_permutation_and_sign_flip():
+    rng = np.random.default_rng(123)
+    p = 45
+    R = _ar1(p, 0.82)
+    z = 10.0 * R[:, 8] - 8.0 * R[:, 31] + np.linalg.cholesky(R) @ rng.normal(size=p)
+    hz = hashlib.sha256(z.tobytes()).hexdigest()
+    hR = hashlib.sha256(R.tobytes()).hexdigest()
+    ra = apsidal.finemap(z, R, n=50_000)
+    rb = apsidal.finemap(z, R, n=50_000)
+    assert hashlib.sha256(z.tobytes()).hexdigest() == hz
+    assert hashlib.sha256(R.tobytes()).hexdigest() == hR
+    assert np.max(np.abs(ra.pip - rb.pip)) <= 1e-12
+
+    perm = rng.permutation(p)
+    rp = apsidal.finemap(z[perm], R[np.ix_(perm, perm)], n=50_000)
+    assert np.max(np.abs(rp.pip - ra.pip[perm])) <= 1e-6
+    assert len(rp.credible_sets) == len(ra.credible_sets)
+
+    sgn = np.ones(p)
+    sgn[[0, 8, 15, 31, 44]] = -1.0
+    rs = apsidal.finemap(z * sgn, R * np.outer(sgn, sgn), n=50_000)
+    assert np.max(np.abs(rs.pip - ra.pip)) <= 1e-6
+    assert np.max(np.abs(rs.beta_mean - ra.beta_mean * sgn)) <= 1e-5
+
+
+def test_degenerate_eigenspace_rank_deficient_permutation():
+    """Regression test: repeated lam=0 (rank-deficient) and lam=1 (monomorphic) eigenspaces."""
+    rng = np.random.default_rng(77)
+    G = rng.binomial(2, 0.3, size=(25, 45)).astype(float)
+    G -= G.mean(axis=0)
+    sd = np.sqrt(np.maximum((G * G).sum(axis=0), 1e-12))
+    R = np.eye(60)
+    R[:45, :45] = (G / sd).T @ (G / sd)
+    R = 0.5 * (R + R.T)
+    np.fill_diagonal(R, 1.0)
+    # Last 15 SNPs are monomorphic/uncorrelated (eigenvalue 1 with multiplicity 15)
+    z = 11.0 * R[:, 5] + rng.normal(size=60)
+    ra = apsidal.finemap(z, R, n=50_000)
+    perm = rng.permutation(60)
+    rp = apsidal.finemap(z[perm], R[np.ix_(perm, perm)], n=50_000)
+    assert len(ra.credible_sets) == len(rp.credible_sets)
+    assert np.max(np.abs(rp.pip - ra.pip[perm])) <= 1e-5
+
+
+def test_twin_reference_parity():
+    rng = np.random.default_rng(7)
+    cases = [
+        ("ar1_clean", 40, 0.85, 0.0, 0.0),
+        ("ar1_oos", 40, 0.85, 0.08, 0.0),
+        ("ar1_inf", 40, 0.85, 0.02, 0.5),
+        ("rankdef", 50, None, 0.05, 0.0),
+        ("indef", 30, "indef", 0.1, 0.1),
+    ]
+    for label, p, rho, s, t2 in cases:
+        if rho == "indef":
+            A = rng.normal(size=(15, p))
+            R = np.corrcoef(A, rowvar=False)
+            R[0, 1] = R[1, 0] = 0.99
+            R[1, 2] = R[2, 1] = 0.99
+            R[0, 2] = R[2, 0] = -0.8
+        elif rho is None:
+            A = rng.normal(size=(20, p))
+            R = np.corrcoef(A, rowvar=False)
+        else:
+            R = _ar1(p, rho)
+        z = 9.0 * R[:, 5] - 6.5 * R[:, 18] + rng.normal(size=p)
+        ref = _reference.reference_finemap_fixed_noise(z, R, sigma2=1.0, s=s, tau2=t2)
+        spec = _spectral.prepare_spectral_ld(R)
+        uz = spec.U.T @ z
+        lp = np.full(p, -math.log(p))
+        lo = math.log(1.0 + spec.m_eff)
+        fast = _finemap._run_ibss_fit(
+            spec, uz, lp, lp, 1.0, s, t2, np.ones(p, dtype=bool),
+            lo, 0.5, p, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True,
+        )
+        assert len(fast["alphas"]) == ref["n_components"], label
+        if fast["alphas"]:
+            qa = np.array([_spectral.sigmoid(lm - lo) for lm in fast["lbfs"]])[:, None]
+            Af = np.stack(fast["alphas"])
+            Mf = np.stack(fast["mus"])
+            pip_f = 1.0 - np.prod(1.0 - qa * Af, axis=0)
+            beta_f = np.sum(qa * Af * Mf, axis=0)
+        else:
+            pip_f = np.zeros(p)
+            beta_f = np.zeros(p)
+        assert np.max(np.abs(ref["pip"] - pip_f)) < 1e-11, label
+        assert np.max(np.abs(ref["beta_mean"] - beta_f)) < 1e-10, label
+
+
+def test_native_cpp_bit_identity_if_built():
+    if not _native.native_available():
+        pytest.skip("Optional C++20 accelerator not built")
+    rng = np.random.default_rng(11)
+    a = rng.uniform(0.1, 10.0, 200)
+    z2 = rng.exponential(2.0, 200)
+    lp = np.full(200, -math.log(200))
+    vg = np.geomspace(1e-4, 1e3, 25)
+    assert np.array_equal(_native.ser_grid(a, z2, lp, vg, 0.0, 1), _native.ser_grid(a, z2, lp, vg, 0.0, 4))
+
+    p = 120
+    m11 = rng.uniform(1.1, 20.0, p)
+    m22 = rng.uniform(1.1, 20.0, p)
+    s1 = rng.normal(size=p)
+    s2 = rng.normal(size=p)
+    lp1 = np.full(p, -math.log(p))
+    A12 = rng.uniform(-0.01, 0.01, (p, p))
+    idx = np.arange(p, dtype=np.int64)
+    r1 = _native.coloc_h3_rows(m11, m22, s1, s2, lp1, lp1, A12, idx, idx, 5.0, 1)
+    r8 = _native.coloc_h3_rows(m11, m22, s1, s2, lp1, lp1, A12, idx, idx, 5.0, 8)
+    assert np.array_equal(r1, r8)
+    lam = rng.uniform(0.01, 20.0, 150)
+    qa = rng.exponential(1.0, 150)
+    sv = np.geomspace(1e-5, 0.99, 14)
+    gv = np.concatenate(([0.0], np.geomspace(1e-5, 100.0, 11)))
+    s1_g, n1_g = _native.spectral_grid_gauss(lam, qa, sv, gv, 1)
+    s8_g, n8_g = _native.spectral_grid_gauss(lam, qa, sv, gv, 8)
+    assert np.array_equal(s1_g, s8_g) and np.array_equal(n1_g, n8_g)
+
+
+def test_allele_flip_recovery_and_pure_null():
+    rng = np.random.default_rng(5)
+    p = 80
+    R = _ar1(p, 0.88)
+    L = np.linalg.cholesky(R)
+    z_null = L @ rng.normal(size=p)
+    rn = apsidal.finemap(z_null, R, n=50_000)
+    assert len(rn.credible_sets) == 0
+
+    z = 14.0 * R[:, 30] + L @ rng.normal(size=p)
+    z[31] = -z[31]  # flip strongest LD tag (r = 0.88)
+    rf = apsidal.finemap(z, R, n=50_000)
+    assert any(30 in cs["indices"] for cs in rf.credible_sets)
+    assert rf.flip_prob[31] > 0.5
+
+
+def test_unbounded_rank_exceeds_ten_non_identity_ld():
+    """Verify recovery of >10 causal variants on genuine correlated LD (not exact identity)."""
+    rng = np.random.default_rng(17)
+    p = 500
+    R = _ar1(p, 0.8)
+    L = np.linalg.cholesky(R)
+    causals = list(range(15, 495, 40))  # 12 well-separated signals in correlated AR(1) LD
+    z = L @ rng.normal(size=p)
+    for c in causals:
+        z += 10.0 * R[:, c]
+    res = apsidal.finemap(z, R, n=100_000)
+    assert len(res.credible_sets) >= 12
+    assert all(any(c in cs["indices"] for cs in res.credible_sets) for c in causals)
+
+
+def test_repeated_positive_eigenvalue_blocks_not_pooled():
+    """Regression: identical 2x2 LD blocks must not pool positive eigenvalues in robust init."""
+    rng = np.random.default_rng(23)
+    p = 120
+    R = np.zeros((p, p))
+    for b in range(60):
+        R[2 * b : 2 * b + 2, 2 * b : 2 * b + 2] = [[1.0, 0.6], [0.6, 1.0]]
+    L = np.linalg.cholesky(R)
+    causals = list(range(0, 120, 10))
+    z = L @ rng.normal(size=p)
+    for c in causals:
+        z += 10.0 * R[:, c]
+    res = apsidal.finemap(z, R, n=100_000)
+    assert len(res.credible_sets) == 12
+
+
+def test_multi_ancestry_annotations_and_all_false_mask():
+    rng = np.random.default_rng(51)
+    R = np.eye(30)
+    R[0, 1] = R[1, 0] = 1.0
+    z1 = np.zeros(30); z1[0] = z1[1] = 10.0
+    z2 = np.zeros(30); z2[0] = z2[1] = 10.0
+    with pytest.raises(ValueError):
+        apsidal.finemap_multi_ancestry([z1, z2], [R, R], annotations=np.full((30, 2), np.nan))
+    A = np.zeros((30, 1)); A[0, 0] = 5.0
+    ra = apsidal.finemap_multi_ancestry([z1, z2], [R, R], annotations=A)
+    assert ra.pip[0] > ra.pip[1] + 0.2
+    rm1 = apsidal.finemap_multi_ancestry([z1], [R], masks=[np.zeros(30, bool)])
+    assert rm1.pip.shape == (30,) and np.all(rm1.pip == 0.0) and len(rm1.credible_sets) == 0
+
+
+def test_runtime_controls_validated_and_forwarded():
+    rng = np.random.default_rng(61)
+    R = _ar1(30, 0.8)
+    L = np.linalg.cholesky(R)
+    z1 = 10.0 * R[:, 5] + L @ rng.normal(size=30)
+    z2 = 9.0 * R[:, 5] + L @ rng.normal(size=30)
+    with pytest.raises(ValueError):
+        apsidal.finemap(z1, R, device="invalid")
+    with pytest.raises(ValueError):
+        apsidal.finemap(z1, R, backend="invalid")
+    with pytest.raises(ValueError):
+        apsidal.finemap(z1, R, n_threads=0)
+    if _native.native_available():
+        calls = {"ser": 0, "h3": 0, "sg": 0}
+        os_, oh_, og_ = _native.ser_grid, _native.coloc_h3_rows, _native.spectral_grid_gauss
+        try:
+            _native.ser_grid = lambda *a, **k: (calls.__setitem__("ser", calls["ser"] + 1) or os_(*a, **k))
+            _native.coloc_h3_rows = lambda *a, **k: (calls.__setitem__("h3", calls["h3"] + 1) or oh_(*a, **k))
+            _native.spectral_grid_gauss = lambda *a, **k: (calls.__setitem__("sg", calls["sg"] + 1) or og_(*a, **k))
+            apsidal.finemap(z1, R, backend="numpy")
+            apsidal.finemap_batch([{"z": z1, "R": R}], backend="numpy")
+            apsidal.finemap_multi_ancestry([z1, z2], [R, R], backend="numpy")
+            apsidal.coloc(z1, z2, R, rho_overlap=0.4, backend="numpy")
+            apsidal.coloc_batch([{"z1": z1, "z2": z2, "R": R, "rho_overlap": 0.4}], backend="numpy")
+            apsidal.coloc_multi([z1, z2], R, backend="numpy")
+        finally:
+            _native.ser_grid, _native.coloc_h3_rows, _native.spectral_grid_gauss = os_, oh_, og_
+        assert calls == {"ser": 0, "h3": 0, "sg": 0}
+
+
+def test_exits_validation_and_cache_key():
+    R = _ar1(15, 0.5)
+    z = np.zeros(15); z[2] = 9.0
+    f = apsidal.finemap(z, R)
+    zn = z.copy(); zn[0] = np.nan
+    with pytest.raises(ValueError):
+        apsidal.coloc_batch([{"z1": z, "z2": zn, "R": R, "fit1": f, "fit2": f}])
+    cr1 = apsidal.coloc(np.array([8.0]), np.array([8.0]), np.array([[1.0]]), rho_overlap=0.5)
+    json.dumps(cr1.diagnostics, allow_nan=False)
+    assert math.isfinite(cr1.diagnostics["lbf_h3"])
+    assert apsidal.finemap_batch([{"z": z, "R": R, "annotations": np.zeros((15, 0))}])["annotation_weights"] == []
+    for bad in [
+        lambda: apsidal.finemap(z, R, n=float("nan")),
+        lambda: apsidal.finemap(z * 1e160, R),
+        lambda: apsidal.coloc(z, z, R, rho_overlap=float("nan")),
+        lambda: apsidal.finemap(z, np.triu(R)),
+        lambda: apsidal.finemap(z, 3.0 * R),
+        lambda: apsidal.finemap_batch([{"z": z}]),
+        lambda: apsidal.coloc_multi([z, z], R, n_list=[1000]),
+        lambda: apsidal.link_genes(f, np.array([np.nan] + [1.0] * 14), pd.DataFrame({"gene_id": ["G1"], "gene_name": ["G1"], "tss": [1.0]})),
+        lambda: apsidal.link_genes(f, np.arange(15, dtype=float), pd.DataFrame({"gene_id": ["G1"], "gene_name": ["G1"], "tss": [np.nan]})),
+        lambda: apsidal.link_genes(f, np.arange(15, dtype=float), pd.DataFrame({"gene_id": ["G1"], "gene_name": ["G1"], "tss": [1.0]}), is_coding=np.zeros(3, bool)),
+    ]:
+        with pytest.raises(ValueError):
+            bad()
+    _spectral.clear_ld_cache()
+    _spectral.prepare_spectral_ld(R, device="cpu")
+    _spectral.prepare_spectral_ld(R, device="cuda")
+    assert len(_spectral._EIGH_CACHE) == 2
+    assert _spectral._EIGH_CACHE_BYTES <= _spectral._EIGH_CACHE_MAX_BYTES
+
+
+def test_coloc_symmetry_overlap_and_eb_batch():
+    rng = np.random.default_rng(29)
+    p = 60
+    R = _ar1(p, 0.8)
+    L = np.linalg.cholesky(R)
+    e1 = rng.normal(size=p)
+    e2 = 0.5 * e1 + math.sqrt(0.75) * rng.normal(size=p)
+    z1 = 12.0 * R[:, 15] + L @ e1
+    z2_h4 = 11.0 * R[:, 15] + L @ e2
+    z2_h3 = 11.0 * R[:, 40] + L @ e2
+    c_h4 = apsidal.coloc(z1, z2_h4, R, n1=50_000, n2=50_000)
+    c_h4_sw = apsidal.coloc(z2_h4, z1, R, n1=50_000, n2=50_000)
+    c_h3 = apsidal.coloc(z1, z2_h3, R, n1=50_000, n2=50_000)
+    assert c_h4.pp_h4 > 0.9
+    assert c_h3.pp_h3 > 0.9
+    assert abs(c_h4.pp_h4 - c_h4_sw.pp_h4) < 1e-2
+    assert abs(sum([c_h4.pp_h0, c_h4.pp_h1, c_h4.pp_h2, c_h4.pp_h3, c_h4.pp_h4]) - 1.0) < 1e-6
+
+    pairs_h4 = [{"z1": 12.0 * R[:, 10 + i] + L @ rng.normal(size=p), "z2": 12.0 * R[:, 10 + i] + L @ rng.normal(size=p), "R": R} for i in range(10)]
+    pairs_h0 = [{"z1": L @ rng.normal(size=p), "z2": L @ rng.normal(size=p), "R": R} for _ in range(10)]
+    b4 = apsidal.coloc_batch(pairs_h4)
+    b0 = apsidal.coloc_batch(pairs_h0)
+    assert b4["learned_priors"]["p4"] > b0["learned_priors"]["p4"] + 0.5
+
+
+def test_functional_null_collapses_and_link_genes_adapters():
+    rng = np.random.default_rng(41)
+    p = 50
+    R = _ar1(p, 0.85)
+    L = np.linalg.cholesky(R)
+    loci = [{"z": 12.0 * R[:, 10 + (i % 30)] + L @ rng.normal(size=p), "R": R, "annotations": rng.normal(size=(p, 4))} for i in range(8)]
+    bu = apsidal.finemap_batch([{"z": x["z"], "R": x["R"]} for x in loci])
+    bn = apsidal.finemap_batch(loci)
+    pu = np.concatenate([r.pip for r in bu["results"]])
+    pn = np.concatenate([r.pip for r in bn["results"]])
+    assert float(np.corrcoef(pu, pn)[0, 1]) > 0.99
+    assert float(np.max(np.abs(bn["annotation_weights"]))) < 0.2
+
+    pos = np.arange(100_000, 100_000 + p * 1000, 1000, dtype=np.int64)
+    genes = pd.DataFrame({"gene_id": ["ENSG1", "ENSG2"], "gene_name": ["SORT1", "OTHER"], "tss": [110_000, 145_000], "start": [109_000, 144_000], "end": [115_000, 149_000]})
+    intaglio = pd.DataFrame({"chrom": ["chr1"], "start": [109_500], "end": [110_500], "gene_name": ["SORT1"], "p_link": [0.95]})
+
+    class MockGRN:
+        tf_names = ["CEBPA"]
+        gene_names = ["SORT1", "OTHER"]
+        weights = np.array([[0.9, 0.05]])
+
+    class MockIso:
+        table = pd.DataFrame({"gene": ["SORT1", "OTHER"], "log2fc": [1.2, 0.0], "log2fc_shrunk": [1.0, 0.0], "pval": [1e-6, 0.8], "padj": [1e-5, 0.9], "lfsr": [1e-5, 0.5]})
+
+    out = apsidal.link_genes(
+        bu["results"][0], pos, genes, chrom=1,
+        eqtl_coloc=[{"gene_id": "ENSG1", "tissue": "liver", "pp_h4": 0.95, "snp_pp_h4": bu["results"][0].pip}],
+        intaglio_links=intaglio, nomos_grn=MockGRN(), isocline_de=MockIso(),
+    )
+    assert out["gene_scores"][0]["gene_name"] in ("SORT1", "OTHER")
+    top = max(out["gene_scores"], key=lambda x: x["posterior"])
+    assert top["gene_name"] == "SORT1"
+    assert sum(g["posterior"] for g in out["gene_scores"]) <= 1.0 + 1e-6
+
+
+def test_cache_retains_single_oversized_entry(monkeypatch):
+    """Regression: a single locus larger than _EIGH_CACHE_MAX_BYTES stays cached for reuse."""
+    _spectral.clear_ld_cache()
+    monkeypatch.setattr(_spectral, "_EIGH_CACHE_MAX_BYTES", 1024)
+    R1 = _ar1(20, 0.5)
+    R2 = _ar1(20, 0.7)
+    calls = {"n": 0}
+    orig_eigh = _spectral.eigh
+
+    def spy_eigh(*args, **kwargs):
+        calls["n"] += 1
+        return orig_eigh(*args, **kwargs)
+
+    monkeypatch.setattr(_spectral, "eigh", spy_eigh)
+    _spectral.prepare_spectral_ld(R1, device="cpu")
+    _spectral.prepare_spectral_ld(R1, device="cpu")
+    assert calls["n"] == 1
+    assert len(_spectral._EIGH_CACHE) == 1
+    _spectral.prepare_spectral_ld(R2, device="cpu")
+    assert calls["n"] == 2
+    assert len(_spectral._EIGH_CACHE) == 1
+    _spectral.clear_ld_cache()
