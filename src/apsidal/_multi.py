@@ -16,6 +16,7 @@ from ._finemap import (
 )
 from ._spectral import (
     SpectralLD,
+    apply_isolated_ld_variance,
     logsumexp_1d,
     prepare_spectral_ld,
     sigmoid,
@@ -174,7 +175,7 @@ def _extract_mv_cs(
         k = min(int(np.searchsorted(csum, coverage, side="left")) + 1, p)
         if k < p:
             thresh = alpha[order[k - 1]]
-            while k < p and (thresh - alpha[order[k]]) <= 1e-12:
+            while k < p and (thresh - alpha[order[k]]) <= 1e-8:
                 k += 1
         idx = sorted(int(i) for i in order[:k])
         cov_actual = float(np.sum(alpha[idx]))
@@ -359,7 +360,7 @@ def _solve_multi_core(
     tau2s = [0.0] * M
     for m, spec in enumerate(specs):
         if spec is not None:
-            s2, sm, t2, _ = _estimate_noise_params(spec.lam, uz_list[m] ** 2, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
+            s2, sm, t2 = _estimate_noise_params(spec.lam, uz_list[m] ** 2, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
             sigma2s[m], s_miss[m], tau2s[m] = s2, sm, t2
 
     def build_suff() -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
@@ -371,7 +372,9 @@ def _solve_multi_core(
                 w_list.append(np.zeros(0))
                 d_list.append(np.zeros(0))
                 continue
+            lm_m = np.where(spec.lam > max(1e-6 * max(1e-12, float(np.max(spec.lam))), 4.0 * max(0.0, -spec.lam_min_raw)), spec.lam, 0.0)
             d = spectral_variance(spec.lam, sigma2s[m], s_miss[m], tau2s[m])
+            d = apply_isolated_ld_variance(spec, d, lm_m, uz_list[m], sigma2s[m], s_miss[m])
             inv_d = 1.0 / d
             a_sub = spec.U2 @ ((spec.lam * spec.lam) * inv_d)
             a_mat[m, mask_arrs[m]] = a_sub
@@ -415,7 +418,7 @@ def _solve_multi_core(
             m2_s = [mm2[m, mk] for mm2 in mu2_mats]
             q_s, ur_s = _compute_expected_spectral_energy(spec.U, spec.U2, spec.lam, uz_list[m], al_s, mu_s, m2_s)
             ur_list[m] = ur_s
-            s2_n, sm_n, t2_n, _ = _estimate_noise_params(spec.lam, q_s, allow_tau=allow_tau, robust_sigma=robust_sigma, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
+            s2_n, sm_n, t2_n = _estimate_noise_params(spec.lam, q_s, allow_tau=allow_tau, robust_sigma=robust_sigma, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
             nd = max(
                 nd,
                 abs(s2_n - sigma2s[m]) / max(1.0, sigma2s[m])

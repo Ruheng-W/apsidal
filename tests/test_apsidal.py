@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.1.0"
+    assert apsidal.__version__ == "0.2.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -417,5 +417,114 @@ def test_cache_retains_single_oversized_entry(monkeypatch):
     assert len(_spectral._EIGH_CACHE) == 1
     _spectral.prepare_spectral_ld(R2, device="cpu")
     assert calls["n"] == 2
-    assert len(_spectral._EIGH_CACHE) == 1
+    assert len(_spectral._EIGH_CACHE) == 2
+    _spectral.prepare_spectral_ld(R1, device="cpu")
+    assert calls["n"] == 2  # still cached for two-LD coloc(R1, R2)!
+    R3 = _ar1(20, 0.3)
+    _spectral.prepare_spectral_ld(R3, device="cpu")
+    assert calls["n"] == 3
+    assert len(_spectral._EIGH_CACHE) == 2  # oldest (R2) evicted
     _spectral.clear_ld_cache()
+
+
+def test_mixed_matched_ld_recovers_isolated_causal():
+    """On matched LD (s=0), a genuine causal variant on an isolated SNP is still recovered."""
+    rng = np.random.default_rng(101)
+    R = np.eye(50)
+    R[:40, :40] = _ar1(40, 0.8)
+    L = np.linalg.cholesky(R)
+    z = 11.0 * R[:, 10] + 10.0 * R[:, 45] + L @ rng.normal(size=50)
+    res = apsidal.finemap(z, R, n=100_000)
+    assert any(10 in cs["indices"] for cs in res.credible_sets)
+    assert any(45 in cs["indices"] for cs in res.credible_sets)
+
+
+def test_standalone_coloc_three_vs_three_distinct():
+    """Standalone coloc controls multiplicity across 3x3 = 9 distinct-causal component pairs."""
+    rng = np.random.default_rng(77)
+    p = 200
+    R = _ar1(p, 0.85)
+    L = np.linalg.cholesky(R)
+    fp = 0
+    for _ in range(10):
+        z1 = L @ rng.normal(size=p)
+        z2 = L @ rng.normal(size=p)
+        for c in (20, 90, 160):
+            z1 += 10.0 * R[:, c]
+        for c in (25, 95, 165):
+            z2 += 10.0 * R[:, c]
+        if apsidal.coloc(z1, z2, R).pp_h4 > 0.5:
+            fp += 1
+    assert fp == 0
+
+
+def test_isolated_variance_continuous_at_s_zero():
+    """Regression: no cliff at s -> 0+ when sigma2 > 1 or tau2 > 0, and twin ref matches default."""
+    rng = np.random.default_rng(109)
+    R = np.eye(60)
+    R[:50, :50] = _ar1(50, 0.8)
+    L = np.linalg.cholesky(R)
+    z = 11.0 * R[:, 10] + 10.0 * R[:, 55] + L @ rng.normal(size=60)
+    spec = _spectral.prepare_spectral_ld(R)
+    lp = np.full(60, -np.log(60))
+    lo = float(np.log(1.0 + spec.m_eff))
+    r0 = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.5, 0.0, 0.5, np.ones(60, bool), lo, 0.5, 60, lock_noise_phase1=True, lock_noise_phase2=True)
+    re = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.5, 1e-12, 0.5, np.ones(60, bool), lo, 0.5, 60, lock_noise_phase1=True, lock_noise_phase2=True)
+    assert abs(max(r0["lbfs"]) - max(re["lbfs"])) < 1e-6
+    ref = _reference.reference_finemap_fixed_noise(z, R, 1.0, 0.05, 0.0)
+    rf = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.0, 0.05, 0.0, np.ones(60, bool), lo, 0.5, 60, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True)
+    qa = np.array([_spectral.sigmoid(lm - lo) for lm in rf["lbfs"]])[:, None]
+    pf = 1.0 - np.prod(1.0 - qa * np.stack(rf["alphas"]), axis=0)
+    assert float(np.max(np.abs(ref["pip"] - pf))) < 1e-11
+
+
+def test_coloc_multi_schema_and_rho_continuity_and_scale_invariance():
+    rng = np.random.default_rng(202)
+    p = 80
+    R = _ar1(p, 0.85)
+    L = np.linalg.cholesky(R)
+    # 1. coloc_multi omits pure-null singletons and returns JSON-serializable schema
+    za = 10.0 * R[:, 10] + L @ rng.normal(size=p)
+    zb = 10.0 * R[:, 10] + L @ rng.normal(size=p)
+    zn = L @ rng.normal(size=p)
+    cm = apsidal.coloc_multi([za, zb, zn], R, trait_names=["A", "B", "Null"])
+    assert len(cm["clusters"]) == 1
+    assert cm["clusters"][0]["trait_indices"] == [0, 1]
+    assert "top_snp" in cm["clusters"][0] and "snp_pp" in cm["clusters"][0] and "mean_pairwise_pp_h4" in cm["clusters"][0]
+    assert isinstance(cm["pairwise_pp_h4"], list) and isinstance(cm["rho_matrix"], list)
+    assert cm["diagnostics"]["n_variants"] == p
+    json.dumps(cm, allow_nan=False)
+    # 2. coloc(R2, rho_overlap=0.5) raises ValueError
+    with pytest.raises(ValueError):
+        apsidal.coloc(za, zb, R, R2=R, rho_overlap=0.5)
+    # 3. Continuous across |rho| = 1e-3 on multi-signal pair
+    z1 = 10.0 * R[:, 20] + 10.0 * R[:, 23] + L @ rng.normal(size=p)
+    z2 = 10.0 * R[:, 20] + 10.0 * R[:, 24] + L @ rng.normal(size=p)
+    c_lo = apsidal.coloc(z1, z2, R, rho_overlap=0.0009)
+    c_hi = apsidal.coloc(z1, z2, R, rho_overlap=0.0011)
+    assert abs(c_hi.diagnostics["lbf_h4"] - c_lo.diagnostics["lbf_h4"]) < 1.0
+    # 4. Scale-invariant rho_overlap under global inflation c=1.6
+    e1 = L @ rng.normal(size=p)
+    e2 = 0.5 * e1 + math.sqrt(0.75) * (L @ rng.normal(size=p))
+    r_1 = apsidal.coloc(e1, e2, R).rho_overlap
+    r_2 = apsidal.coloc(1.6 * e1, 1.6 * e2, R).rho_overlap
+    assert abs(r_1 - r_2) < 0.08
+    # 5. Exact joint allele-recoding invariance of rho_overlap
+    sgn = rng.choice([-1.0, 1.0], size=p)
+    r_flip = apsidal.coloc(sgn * e1, sgn * e2, R * np.outer(sgn, sgn)).rho_overlap
+    assert abs(r_1 - r_flip) < 1e-10
+
+
+def test_rho_overlap_finite_ref_null():
+    """Regression: pure null overlap=0.5 with finite n_ref=500 reference is not collapsed to 0."""
+    rng = np.random.default_rng(303)
+    p = 200
+    R0 = _ar1(p, 0.7)
+    L0 = np.linalg.cholesky(R0)
+    vals = []
+    for _ in range(8):
+        R = np.corrcoef(rng.normal(size=(500, p)) @ L0.T, rowvar=False)
+        e1 = L0 @ rng.normal(size=p)
+        e2 = 0.5 * e1 + math.sqrt(0.75) * (L0 @ rng.normal(size=p))
+        vals.append(apsidal.coloc(e1, e2, R).rho_overlap)
+    assert float(np.mean(vals)) > 0.35

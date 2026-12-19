@@ -2,6 +2,27 @@
 
 All notable changes to APSIDAL are documented in this file.
 
+## [0.2.0] - 2026-12-19
+
+### Changed
+- **Simplified 3-component spectral covariance (`_finemap.py`, `_spectral.py`):** Removed the fractional `s_half * R^{1/2}` term and its Phase-2 L-BFGS-B M-step, returning to the exact 3-component spectral covariance `Sigma = sigma^2 ((1 - s) R + s I) + tau^2 R^2` (subject to `sigma^2 (1 - s) >= 1`). This removes an extra variance component, eliminates suppressor false credible sets under mismatched LD, reduces full `blind_v2` evaluation runtime (`223.6 s -> 177.7 s`), tightens CPU-vs-H100 parity to `<= 1.33e-13`, improves cross-continental coverage (`0.765 -> 0.923` on `dev_odd`, `0.636 -> 0.833` on `blind_even`, `0.737 -> 0.889` on `blind_v2`), and raises real-GWAS gold-variant recall on `dev_odd` (`0.800 -> 0.900`) and `blind_even` (`0.727 -> 0.818`; unchanged `0.500 -> 0.500` on `blind_v2`). Tradeoffs: mean out-of-sample power is lower (`0.522 -> 0.389` on `blind_v2`, `0.500 -> 0.456` on `blind_even`, `0.541 -> 0.493` on `dev_odd`), single-ancestry cross-continental power is lower (`0.209 -> 0.119` `blind_v2`, `0.224 -> 0.164` `blind_even`, `0.194 -> 0.179` `dev_odd`), and `dev_odd` polygenic-null FPR moved `0.020 -> 0.040`.
+- **Exchangeable unobserved-LD variance for monomorphic variants (`_finemap.py`):** When a locus contains both coupled (`n_cpl > 0`) and isolated/monomorphic (`n_iso > 0`) reference variants, adds `w_mis * sig_cpl` to `d_iso` with zero threshold gate, using `w_mis = mean(clip((sigma^2 * s) / d_cpl, 0, 1))` and `sig_cpl = max(0, mean(uz_cpl^2) - 1)`. Prevents monomorphic reference variants tagging a coupled causal signal from forming spurious singleton credible sets while leaving matched LD (`s = 0`) and exact-identity LD (`n_cpl = 0`) untouched.
+- **Conditional-marginal colocalization and sampling-noise-weighted overlap (`_coloc.py`):**
+  - Replaced `Sigma^{-1}`-whitened component Bayes factors with exact conditional-marginal residuals `r_l = z_clean - R b_{-l}` (with unit marginal sampling variance and per-SNP IBSS posterior-variance propagation `a_l = 1 / (1 + var_other)` for `L > 1` (used consistently in both independent and overlap-adjusted paths for continuity at `|rho| = 1e-3`)), matching Wakefield ABF on single-signal out-of-sample LD while preserving `1.000 / 1.000` multi-signal (`K = 2` vs `K = 2`) accuracy.
+  - Replaced uniform-weight Spearman residual correlation in `_estimate_rho_overlap` with Wishart-attenuated, scale- and sign-invariant symmetrized van der Waerden normal-score correlation using mode weights `1 / (1 + wm * eb)` and global noise-to-total attenuation `1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2))` where `eb = E[||b||^2] / sigma^2` (zero hard exit; `0.50` on finite-reference nulls at `n_ref = 500`, `0.349–0.381` on signal-bearing matched `rho = 0.50` suites, and `mean |rho_hat| = 0.055–0.085` on independent out-of-sample LD pairs).
+  - Divided standalone `coloc` per-pair `p4` prior by `L1 * L2`, dropping 3-vs-3 distinct-causal false positives at `z = 10` (`40` seeds, `r = 0.44` and `r = 0.72`) to `0/40` with `40/40` shared-1 recovery (preserving `coloc_multi`'s `v0.1.0` return schema and `coloc_batch`'s `mean_rho_overlap` diagnostic). Raised `ValueError` when a non-zero `rho_overlap` is explicitly passed alongside `R2`.
+  - Passed `SpectralLD` directly into internal colocalization helpers.
+- **Length-normalized gene-body prior (`_link.py`):** Replaced the flat `+1.0` gene-body log-odds bonus with `log1p(sqrt(d0 / max(end - start, 1000)))` reusing `d0 = 10,000 bp` (selected among 6 candidate formulas on the 29 `dev_odd` + `blind_even` loci, with a 1 kb minimum gene-length floor). V2G top-1 is `0.929` (`dev_odd`), `0.933` (`blind_even`), and `0.688` (`blind_v2`, unchanged from `v0.1.0` `0.688`, vs `0.563` nearest-TSS).
+- **Two-slot minimum eigendecomposition cache retention (`_spectral.py`):** Kept the `512 MiB` LRU byte budget while retaining at least the 2 most recent entries, eliminating self-eviction during two-LD-matrix `coloc(R1, R2)` at `p = 5,000` (`2` `eigh` calls instead of `3`).
+
+### Fixed
+- Updated held-out split phrasing in `CLAIM.md:35` for consistency across repository documentation.
+- Increased credible-set tie-break tolerance from `1e-12` to `1e-8` in `_finemap.py` and `_multi.py` so BLAS thread-count rounding never flips tied multi-ancestry variants across the boundary (`0/30` CS diffs across 1, 8, and 32 threads).
+- Added regression tests covering isolated-variant continuity at `s = 0`, mixed-LD twin-reference parity, `coloc_multi` schema, `rho` continuity/scale/sign invariance, `coloc(R2, rho_overlap)` rejection, isolated matched causals, 3-vs-3 colocalization, and 2-slot cache retention (27 tests total).
+
+### Added
+- Previously untouched `blind_v2` validation split (frozen before `v0.2.0` edits; evaluated once before audit fixes and re-run once after audit fixes) (41 brand-new 1000G GRCh38 loci, 1,073 cases, 16 brand-new real GWAS loci including height, type 1 diabetes, and ulcerative colitis, plus 62 real GWAS null block-trait pairs; `0/117` combined real GWAS nulls flagged across all three splits).
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

@@ -11,6 +11,7 @@ from . import _native
 from ._spectral import (
     SpectralLD,
     active_spectral_mask,
+    apply_isolated_ld_variance,
     logsumexp_1d,
     pool_nullspace_energy,
     prepare_spectral_ld,
@@ -122,17 +123,17 @@ def _estimate_noise_params(
     lam_min_raw: float = 0.0,
     use_native: bool = True,
     n_threads: int = 1,
-) -> tuple[float, float, float, float]:
+) -> tuple[float, float, float]:
     """Exact profile marginal-likelihood MLE for (sigma2, s, tau2) with sigma2 >= 1."""
     p = lam.shape[0]
     if p <= 1:
         s2 = max(1.0, float(q[0])) if p == 1 else 1.0
-        return s2, 0.0, 0.0, 0.0
+        return s2, 0.0, 0.0
 
     lam_pool, q_pool, has_null_energy = pool_nullspace_energy(lam, q, lam_min_raw=lam_min_raw, is_isolated=is_isolated)
     active = active_spectral_mask(lam_pool, q_pool, lam_min_raw=lam_min_raw)
     if int(np.sum(active)) == 0:
-        return 1.0, 0.0, 0.0, 0.0
+        return 1.0, 0.0, 0.0
     la = lam_pool[active]
     qa = q_pool[active]
     la2 = la * la
@@ -222,94 +223,9 @@ def _estimate_noise_params(
     # has_null_energy already computed rotation-invariantly above
     s_out = 0.0 if (s_b <= 2e-5 and not has_null_energy) else float(np.clip(s_b, 1e-5 if has_null_energy else 0.0, 1.0))
     tau2_out = 0.0 if (not allow_tau or g_b <= 0.0) else float(s2_b * g_b)
-    return float(s2_b), s_out, tau2_out, 0.0
+    return float(s2_b), s_out, tau2_out
 
 
-def _estimate_noise_4comp(
-    lam: np.ndarray,
-    q: np.ndarray,
-    s2_init: float,
-    s_init: float,
-    t2_init: float,
-    sh_init: float = 0.0,
-    is_isolated: np.ndarray | None = None,
-    lam_min_raw: float = 0.0,
-) -> tuple[float, float, float, float]:
-    """Exact-gradient L-BFGS-B M-step for the 4-component fractional-spectral covariance:
-
-        Sigma = a1 * R + a0 * I + ah * R^{1/2} + a2 * R^2
-
-    with a1 >= 1, a0 >= 0, ah >= 0, a2 >= 0 on active_spectral_mask.
-    Warm-started from the 3-component profile-ML optimum so Gaussian NLL never increases.
-    """
-    p = lam.shape[0]
-    if p <= 8:
-        return s2_init, s_init, t2_init, 0.0
-    lam_pool, q_pool, has_null_4 = pool_nullspace_energy(lam, q, lam_min_raw=lam_min_raw, is_isolated=is_isolated)
-    active = active_spectral_mask(lam_pool, q_pool, lam_min_raw=lam_min_raw)
-    m = int(np.sum(active))
-    if m < 8:
-        return s2_init, s_init, t2_init, 0.0
-    la = lam_pool[active]
-    qa = q_pool[active]
-    if float(np.sum(qa)) <= 1e-20:
-        return 1.0, 0.0, 0.0, 0.0
-    ls = np.sqrt(la)
-    l2 = la * la
-    inv_m = 1.0 / float(m)
-
-    a1_0 = max(1.0, s2_init * (1.0 - s_init))
-    a0_0 = max(1e-8, s2_init * s_init)
-    ah_0 = max(1e-4, sh_init) if sh_init > 0.0 else 1e-3
-    a2_0 = max(1e-6, t2_init)
-
-    # Evaluate baseline 3-component NLL strictly on the same active modes
-    w_base = np.maximum(a1_0 * la + max(1e-12, s2_init * s_init) + max(0.0, t2_init) * l2, 1e-12)
-    nll_base = float(np.sum(np.log(w_base) + qa / w_base)) * inv_m
-
-    bounds = [(0.0, 18.0), (math.log(1e-8), 18.0), (-20.0, 18.0), (-20.0, 18.0)]
-
-    def obj_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
-        a1 = math.exp(float(x[0]))
-        a0 = math.exp(float(x[1]))
-        ah = math.exp(float(x[2]))
-        a2 = math.exp(float(x[3]))
-        w = a1 * la + a0 + ah * ls + a2 * l2
-        inv_w = 1.0 / w
-        val = float(np.sum(np.log(w) + qa * inv_w)) * inv_m
-        g = inv_w * (1.0 - qa * inv_w) * inv_m
-        return val, np.array([
-            float(np.dot(g, la)) * a1,
-            float(np.sum(g)) * a0,
-            float(np.dot(g, ls)) * ah,
-            float(np.dot(g, l2)) * a2,
-        ], dtype=np.float64)
-
-    x0 = np.array([
-        math.log(min(1e7, a1_0)),
-        math.log(min(1e7, a0_0)),
-        math.log(min(1e7, ah_0)),
-        math.log(min(1e7, a2_0)),
-    ], dtype=np.float64)
-    res = minimize(obj_grad, x0, method="L-BFGS-B", jac=True, bounds=bounds,
-                   options={"ftol": 1e-10, "gtol": 1e-7, "maxiter": 30})
-    if float(res.fun) >= nll_base - 1e-6:
-        return s2_init, s_init, t2_init, 0.0
-
-    a1 = max(1.0, float(math.exp(res.x[0])))
-    a0 = float(math.exp(res.x[1]))
-    ah = float(math.exp(res.x[2]))
-    a2 = float(math.exp(res.x[3]))
-    if ah < 1e-7:
-        ah = 0.0
-    if a2 < 1e-7:
-        a2 = 0.0
-    if a0 < 2e-5:
-        if not has_null_4:
-            a0 = 0.0
-    sigma2 = a1 + a0
-    s_mis = float(np.clip(a0 / sigma2, 0.0, 1.0)) if sigma2 > 0.0 else 0.0
-    return float(sigma2), s_mis, float(a2), float(ah)
 
 
 def _estimate_robust_s_loo(
@@ -561,7 +477,7 @@ def _extract_credible_sets(
         # Include exact ties at the boundary for exact collinear/permutation symmetry
         if k < p:
             thresh = alpha[order[k - 1]]
-            while k < p and (thresh - alpha[order[k]]) <= 1e-12:
+            while k < p and (thresh - alpha[order[k]]) <= 1e-8:
                 k += 1
         idx = sorted(int(i) for i in order[:k])
         cov_actual = float(np.sum(alpha[idx]))
@@ -611,7 +527,7 @@ def _extract_credible_sets(
 
 def _gauss_mle_ll(lam: np.ndarray, q: np.ndarray, active: np.ndarray, is_isolated: np.ndarray | None = None, lam_min_raw: float = 0.0, use_native: bool = True, n_threads: int = 1) -> tuple[float, float, float, float]:
     """Return exact Gaussian profile log-likelihood (up to additive const) and (sigma2, s, tau2)."""
-    s2, s, t2, _ = _estimate_noise_params(lam, q, allow_tau=True, robust_sigma=False, is_isolated=is_isolated, lam_min_raw=lam_min_raw, use_native=use_native, n_threads=n_threads)
+    s2, s, t2 = _estimate_noise_params(lam, q, allow_tau=True, robust_sigma=False, is_isolated=is_isolated, lam_min_raw=lam_min_raw, use_native=use_native, n_threads=n_threads)
     d = spectral_variance(lam[active], s2, max(s, 1e-5), t2)
     ll = -0.5 * float(np.sum(np.log(d) + np.maximum(q[active], 0.0) / d))
     return ll, s2, s, t2
@@ -633,14 +549,14 @@ def _clean_z_bayesian(
     lam = spec.lam
     q_raw = uz_raw * uz_raw
 
-    s2_0, _, _, _ = _estimate_noise_params(lam, q_raw, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
+    s2_0, _, _ = _estimate_noise_params(lam, q_raw, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
     sr_0 = _estimate_robust_s_loo(spec, uz_raw, s2_0)
     z_c1, fp1, op1, _ = _corruption_estep(spec, z, uz_raw, s2_0, sr_0, 0.0)
     uz_c1 = spec.U.T @ z_c1
 
     # Optional second sequential pass continuing from z_c1 if repairing reduced robust noise
     cands = [(z_c1, fp1, op1, uz_c1, sr_0, s2_0)]
-    s2_1, _, _, _ = _estimate_noise_params(lam, uz_c1 * uz_c1, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
+    s2_1, _, _ = _estimate_noise_params(lam, uz_c1 * uz_c1, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
     sr_1 = _estimate_robust_s_loo(spec, uz_c1, s2_1)
     if (s2_1 < 0.85 * s2_0 or sr_1 < 0.8 * sr_0) and float(np.max(np.abs(z_c1 - z))) > 1e-8:
         z_c2, _, _, _ = _corruption_estep(spec, z_c1, uz_c1, s2_1, sr_1, 0.0)
@@ -738,7 +654,6 @@ def _run_ibss_fit(
     max_phase2: int = 60,
     lock_noise_phase1: bool = False,
     lock_noise_phase2: bool = False,
-    s_half_init: float = 0.0,
     use_native: bool = True,
     n_threads: int = 1,
 ) -> dict[str, Any]:
@@ -747,14 +662,13 @@ def _run_ibss_fit(
     sigma2 = float(sigma2_init)
     s_mis = float(s_init)
     tau2 = float(tau2_init)
-    s_half = float(s_half_init)
 
     lam_max_loc = max(1e-12, float(np.max(lam)))
     tol_lam_loc = max(1e-6 * lam_max_loc, 4.0 * max(0.0, -spec.lam_min_raw))
     lam_clean = np.where(lam > tol_lam_loc, lam, 0.0)
-
-    def spectral_ops(s2_v: float, sm_v: float, t2_v: float, sh_v: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        dv = spectral_variance(lam_clean, s2_v, sm_v, t2_v, sh_v)
+    def spectral_ops(s2_v: float, sm_v: float, t2_v: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        dv = spectral_variance(lam_clean, s2_v, sm_v, t2_v)
+        dv = apply_isolated_ld_variance(spec, dv, lam_clean, uz, s2_v, sm_v)
         inv_d = 1.0 / dv
         av = U2 @ ((lam_clean * lam_clean) * inv_d)
         wv = lam_clean * inv_d
@@ -769,7 +683,7 @@ def _run_ibss_fit(
     neg_kls: list[float] = []
 
     ur = uz.copy()
-    lam_hat, d_vec, a_vec, w_vec = spectral_ops(sigma2, s_mis, tau2, s_half)
+    lam_hat, d_vec, a_vec, w_vec = spectral_ops(sigma2, s_mis, tau2)
     n_iter = 0
     converged = False
 
@@ -807,8 +721,8 @@ def _run_ibss_fit(
         n_iter += 1
         if not lock_noise_phase1:
             q_spec, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s)
-            sigma2, s_mis, tau2, _ = _estimate_noise_params(lam, q_spec, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
-            lam_hat, d_vec, a_vec, w_vec = spectral_ops(sigma2, s_mis, tau2, s_half)
+            sigma2, s_mis, tau2 = _estimate_noise_params(lam, q_spec, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
+            lam_hat, d_vec, a_vec, w_vec = spectral_ops(sigma2, s_mis, tau2)
             _, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s)
 
     # Phase 2: joint IBSS + exact spectral noise EM under unmasked lp_full
@@ -841,16 +755,14 @@ def _run_ibss_fit(
 
         if not lock_noise_phase2:
             q_spec, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s)
-            s2_g, sm_g, t2_g, _ = _estimate_noise_params(lam, q_spec, allow_tau=True, robust_sigma=False, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
-            s2_n, sm_n, t2_n, sh_n = _estimate_noise_4comp(lam, q_spec, s2_g, sm_g, t2_g, s_half, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw)
+            s2_n, sm_n, t2_n = _estimate_noise_params(lam, q_spec, allow_tau=True, robust_sigma=False, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
             noise_diff = (
                 abs(s2_n - sigma2) / max(1.0, sigma2)
                 + abs(sm_n - s_mis)
                 + abs(t2_n - tau2) / max(1.0, tau2)
-                + abs(sh_n - s_half) / max(1.0, s_half)
             )
-            sigma2, s_mis, tau2, s_half = s2_n, sm_n, t2_n, sh_n
-            lam_hat, d_vec, a_vec, w_vec = spectral_ops(sigma2, s_mis, tau2, s_half)
+            sigma2, s_mis, tau2 = s2_n, sm_n, t2_n
+            lam_hat, d_vec, a_vec, w_vec = spectral_ops(sigma2, s_mis, tau2)
             _, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s)
         else:
             noise_diff = 0.0
@@ -894,7 +806,6 @@ def _run_ibss_fit(
         "sigma2": sigma2,
         "s_mis": s_mis,
         "tau2": tau2,
-        "s_half": s_half,
         "elbo": elbo,
         "converged": converged,
         "n_iter": n_iter,
@@ -968,7 +879,7 @@ def _solve_single_locus(
     active_m = active_spectral_mask(lam, uz * uz, spec.lam_min_raw)
 
     # Initial (sigma2, s_mis) via robust Student-t spectral profile ML (tau2=0 for greedy growth)
-    s2_init, s_init, t2_init, sh_init = _estimate_noise_params(lam, uz * uz, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=nt)
+    s2_init, s_init, t2_init = _estimate_noise_params(lam, uz * uz, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=nt)
     max_components = max(1, min(p, int(math.ceil(spec.m_eff * 2.0))))
 
     best = _run_ibss_fit(
@@ -1017,7 +928,6 @@ def _solve_single_locus(
                     max_phase2=30,
                     lock_noise_phase1=True,
                     lock_noise_phase2=True,
-                    s_half_init=best.get("s_half", 0.0),
                     use_native=use_native, n_threads=nt,
                 )
                 total_iter += cand["n_iter"]
@@ -1032,11 +942,11 @@ def _solve_single_locus(
         tol_lc = max(1e-6 * max(1e-12, float(np.max(lam))), 4.0 * max(0.0, -spec.lam_min_raw))
         lh_b = np.where(lam > tol_lc, lam, 0.0)
         q_b, _ = _compute_expected_spectral_energy(U, U2, lh_b, uz, best["alphas"], best["mus"], best["mu2s"])
-        s2_g, sm_g, t2_g, _ = _estimate_noise_params(lam, q_b, allow_tau=True, robust_sigma=False, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=nt)
-        s2_p, sm_p, t2_p, sh_p = _estimate_noise_4comp(lam, q_b, s2_g, sm_g, t2_g, best.get("s_half", 0.0), is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw)
-        best["sigma2"], best["s_mis"], best["tau2"], best["s_half"] = s2_p, sm_p, t2_p, sh_p
+        s2_p, sm_p, t2_p = _estimate_noise_params(lam, q_b, allow_tau=True, robust_sigma=False, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=nt)
+        best["sigma2"], best["s_mis"], best["tau2"] = s2_p, sm_p, t2_p
         lh_p = lh_b
-        dv_p = spectral_variance(lh_p, s2_p, sm_p, t2_p, sh_p)
+        dv_p = spectral_variance(lh_p, s2_p, sm_p, t2_p)
+        dv_p = apply_isolated_ld_variance(spec, dv_p, lh_p, uz, s2_p, sm_p)
         av_p = U2 @ ((lh_p * lh_p) / dv_p)
         wv_p = lh_p / dv_p
         _, ur_p = _compute_expected_spectral_energy(U, U2, lh_p, uz, best["alphas"], best["mus"], best["mu2s"])
@@ -1067,7 +977,6 @@ def _solve_single_locus(
     sigma2 = best["sigma2"]
     s_mis = best["s_mis"]
     tau2 = best["tau2"]
-    s_half = float(best.get("s_half", 0.0))
 
     # Sort components deterministically by descending lbf
     if alphas:
@@ -1101,7 +1010,6 @@ def _solve_single_locus(
     css = _extract_credible_sets(spec.R, alphas, lbfs, vs, q_active, coverage, log_prior_odds)
 
     diag = {
-        "s_half": float(s_half),
         "m_eff": float(spec.m_eff),
         "rank_pos": int(spec.rank_pos),
         "lam_min_raw": float(spec.lam_min_raw),

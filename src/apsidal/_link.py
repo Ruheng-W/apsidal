@@ -70,7 +70,8 @@ def link_genes(
     d0 = 10_000.0
     log_dist = -1.5 * np.log1p(d_tss / d0)
     # Gene-body proximity boost (smoothly favors intron/exon host gene)
-    log_body = np.where(in_body, 1.0, 0.0)
+    gene_len = np.maximum(g_end[:, None] - g_start[:, None], 1000.0)
+    log_body = np.where(in_body, np.log1p(np.sqrt(d0 / gene_len)), 0.0)
 
     # 2. Coding and exonic variant-in-gene-body evidence (strong empirical enrichment)
     log_coding = np.where(in_body & coding_arr[None, :], 3.5, 0.0)

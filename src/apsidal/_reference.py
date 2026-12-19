@@ -65,7 +65,6 @@ def reference_finemap_fixed_noise(
     sigma2: float = 1.0,
     s: float = 0.0,
     tau2: float = 0.0,
-    s_half: float = 0.0,
 ) -> dict[str, np.ndarray | float]:
     """Direct explicit-matrix IBSS twin reference for z ~ N(R b, Sigma(sigma2, s, tau2)).
 
@@ -76,14 +75,38 @@ def reference_finemap_fixed_noise(
     R = 0.5 * (np.asarray(R, dtype=np.float64) + np.asarray(R, dtype=np.float64).T)
     np.fill_diagonal(R, 1.0)
     p = len(z)
-    vals, vecs = np.linalg.eigh(R)
+    off_abs = np.sum(np.abs(R), axis=1) - 1.0
+    iso_var = off_abs <= 1e-12
+    cpl_idx = np.flatnonzero(~iso_var)
+    iso_idx = np.flatnonzero(iso_var)
+    vals = np.empty(p, dtype=np.float64)
+    vecs = np.zeros((p, p), dtype=np.float64)
+    is_iso_mode = np.zeros(p, dtype=bool)
+    if cpl_idx.size > 0:
+        vs, us = np.linalg.eigh(R[np.ix_(cpl_idx, cpl_idx)])
+        vals[:cpl_idx.size] = vs
+        vecs[np.ix_(cpl_idx, np.arange(cpl_idx.size))] = us
+    if iso_idx.size > 0:
+        vals[cpl_idx.size:] = 1.0
+        vecs[iso_idx, np.arange(cpl_idx.size, p)] = 1.0
+        is_iso_mode[cpl_idx.size:] = True
+    ord_e = np.argsort(vals, kind="mergesort")
+    vals, vecs, is_iso_mode = vals[ord_e], vecs[:, ord_e], is_iso_mode[ord_e]
     lam_min_raw = float(vals[0])
     lam_pos = np.maximum(vals, 0.0)
     lam_sum = float(np.sum(lam_pos))
     m_eff = float(np.clip((np.sum(np.sqrt(lam_pos))) ** 2 / max(lam_sum, 1e-12), 1.0, float(p)))
     tol_l = max(1e-6 * max(1e-12, float(np.max(lam_pos))), 4.0 * max(0.0, -lam_min_raw))
     lam = np.where(lam_pos > tol_l, lam_pos, 0.0)
-    d = np.maximum(sigma2 * ((1.0 - s) * lam + s) + s_half * np.sqrt(lam) + tau2 * lam * lam, 1e-12)
+    d = np.maximum(sigma2 * ((1.0 - s) * lam + s) + tau2 * lam * lam, 1e-12)
+    cpl_m = ~is_iso_mode
+    cpl_pos = cpl_m & (lam > 0.0)
+    if np.any(is_iso_mode) and np.any(cpl_pos):
+        uz = vecs.T @ z
+        sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)
+        if sig_cpl > 0.0:
+            w_mis = float(np.mean(np.clip((sigma2 * s) / d[cpl_pos], 0.0, 1.0)))
+            d[is_iso_mode] = d[is_iso_mode] + w_mis * sig_cpl
     P = (vecs * (1.0 / d)) @ vecs.T
     R_psd = (vecs * lam) @ vecs.T
     PR = P @ R_psd

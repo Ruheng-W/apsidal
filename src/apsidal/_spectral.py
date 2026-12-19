@@ -21,7 +21,6 @@ class SpectralLD:
     U: np.ndarray
     U2: np.ndarray
     lam: np.ndarray
-    sqrt_lam: np.ndarray
     is_isolated: np.ndarray
     lam_min_raw: float
     m_eff: float
@@ -130,7 +129,6 @@ def prepare_spectral_ld(R: np.ndarray, device: str | None = None) -> SpectralLD:
             U=np.ones((1, 1), dtype=np.float64),
             U2=np.ones((1, 1), dtype=np.float64),
             lam=np.ones(1, dtype=np.float64),
-            sqrt_lam=np.ones(1, dtype=np.float64),
             is_isolated=np.ones(1, dtype=bool),
             lam_min_raw=1.0,
             m_eff=1.0,
@@ -189,19 +187,18 @@ def prepare_spectral_ld(R: np.ndarray, device: str | None = None) -> SpectralLD:
             U=vecs,
             U2=vecs * vecs,
             lam=lam,
-            sqrt_lam=np.sqrt(lam),
             is_isolated=is_isolated,
             lam_min_raw=lam_min_raw,
             m_eff=m_eff,
             rank_pos=max(1, rank_pos),
         )
 
-    nbytes = int(spec.R.nbytes + spec.U.nbytes + spec.U2.nbytes + spec.lam.nbytes + spec.sqrt_lam.nbytes + spec.is_isolated.nbytes)
-    while _EIGH_CACHE and (_EIGH_CACHE_BYTES + nbytes) > _EIGH_CACHE_MAX_BYTES:
+    nbytes = int(spec.R.nbytes + spec.U.nbytes + spec.U2.nbytes + spec.lam.nbytes + spec.is_isolated.nbytes)
+    while len(_EIGH_CACHE) >= 2 and (_EIGH_CACHE_BYTES + nbytes) > _EIGH_CACHE_MAX_BYTES:
         _, (old_sz, _) = _EIGH_CACHE.popitem(last=False)
         _EIGH_CACHE_BYTES -= old_sz
-    # Always retain the single most recent entry so multi-call coloc/annotations on one
-    # locus larger than 512 MiB (e.g. p = 5,000) do not recompute eigh repeatedly.
+    # Always retain at least the 2 most recent entries so same-LD and two-LD coloc(R1, R2)
+    # on loci larger than 512 MiB (e.g. p = 5,000) do not self-evict and recompute eigh.
     _EIGH_CACHE[key] = (nbytes, spec)
     _EIGH_CACHE_BYTES += nbytes
     return spec
@@ -212,13 +209,44 @@ def spectral_variance(
     sigma2: float,
     s: float,
     tau2: float,
-    s_half: float = 0.0,
 ) -> np.ndarray:
-    """Compute diagonal eigenvalues d_k of Sigma = sigma2*((1-s)*R + s*I) + s_half*R^{1/2} + tau2*R^2."""
+    """Compute diagonal eigenvalues d_k of Sigma = sigma2*((1-s)*R + s*I) + tau2*R^2."""
     d = sigma2 * ((1.0 - s) * lam + s) + tau2 * (lam * lam)
-    if s_half > 0.0:
-        d = d + s_half * np.sqrt(np.maximum(lam, 0.0))
     return np.maximum(d, 1e-12)
+
+
+def apply_isolated_ld_variance(
+    spec: SpectralLD,
+    dv: np.ndarray,
+    lam_clean: np.ndarray,
+    uz: np.ndarray,
+    sigma2: float,
+    s: float,
+) -> np.ndarray:
+    """Add continuous exchangeable unobserved-LD variance to isolated (monomorphic) variants.
+
+    When a locus contains both coupled (n_cpl > 0) and isolated (n_iso > 0) reference variants,
+    an isolated variant has unobserved LD to the coupled block. Weighting the coupled block's
+    excess signal energy sig_cpl = max(0, mean(uz_cpl^2) - 1) by the exact isotropic mismatch
+    variance fraction w_mis = mean(clip((sigma2 * s) / d_cpl, 0, 1)) gives a smooth law with
+    w_mis = 0 identically at s = 0 (even when sigma2 > 1 or tau2 > 0) and zero threshold gate.
+    """
+    iso_m = spec.is_isolated
+    if not np.any(iso_m):
+        return dv
+    cpl_m = ~iso_m
+    cpl_pos = cpl_m & (lam_clean > 0.0)
+    if not np.any(cpl_pos):
+        return dv
+    sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)
+    if sig_cpl <= 0.0:
+        return dv
+    w_mis = float(np.mean(np.clip((sigma2 * s) / dv[cpl_pos], 0.0, 1.0)))
+    if w_mis <= 0.0:
+        return dv
+    out = dv.copy()
+    out[iso_m] = out[iso_m] + w_mis * sig_cpl
+    return out
 
 
 def logsumexp_1d(x: np.ndarray) -> float:
