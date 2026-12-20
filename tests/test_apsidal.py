@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.2.2"
+    assert apsidal.__version__ == "0.3.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -633,3 +633,168 @@ def test_coloc_inflated_overlap_null_no_collapse():
         e2 = 0.5 * e1 + math.sqrt(0.75) * 2.0 * (L @ rng.normal(size=p))
         rhos.append(apsidal.coloc(e1, e2, R).rho_overlap)
     assert float(np.mean(rhos)) > 0.35
+
+
+def test_v030_isolated_twin_parity_and_recall():
+    """Twin reference matches v0.2.2 isolated-variant variance; isolated causals beside null coupled blocks stay recovered."""
+    import math
+    from apsidal import _finemap, _reference, _spectral
+
+    rng = np.random.default_rng(123)
+    p = 40
+    R = np.eye(p)
+    R[:32, :32] = 0.75 ** np.abs(np.arange(32)[:, None] - np.arange(32)[None, :])
+    z = rng.normal(size=p)
+    z[10] += 10.0
+    z[35] += 22.0
+    ref = _reference.reference_finemap_fixed_noise(z, R, sigma2=1.2, s=0.05, tau2=0.1)
+    spec = _spectral.prepare_spectral_ld(R)
+    lp = np.full(p, -math.log(p))
+    lo = math.log(1.0 + spec.m_eff)
+    fast = _finemap._run_ibss_fit(
+        spec, spec.U.T @ z, lp, lp, 1.2, 0.05, 0.1, np.ones(p, dtype=bool),
+        lo, 0.5, p, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True,
+    )
+    qa = np.array([_spectral.sigmoid(lm - lo) for lm in fast["lbfs"]])[:, None]
+    pip_f = 1.0 - np.prod(1.0 - qa * np.stack(fast["alphas"]), axis=0)
+    assert float(np.max(np.abs(ref["pip"] - pip_f))) < 1e-11
+
+    p_cpl = 600
+    Rt = 0.8 ** np.abs(np.arange(p_cpl)[:, None] - np.arange(p_cpl)[None, :])
+    Lt = np.linalg.cholesky(Rt)
+    hits = 0
+    for sd in range(10):
+        rng2 = np.random.default_rng(500 + sd)
+        X = rng2.normal(size=(500, p_cpl)) @ Lt.T
+        X = (X - X.mean(0)) / X.std(0)
+        Rr = np.eye(p_cpl + 5)
+        Rr[:p_cpl, :p_cpl] = (X.T @ X) / 500.0
+        np.fill_diagonal(Rr, 1.0)
+        zn = np.concatenate([Lt @ rng2.normal(size=p_cpl), rng2.normal(size=5)])
+        zn[p_cpl] = 6.5
+        if any(cs["indices"] == [p_cpl] for cs in apsidal.finemap(zn, Rr).credible_sets):
+            hits += 1
+    assert hits >= 7
+
+    # Note: hidden-tag suppression on isolated variants is deferred to v0.4.0 (v0.2.2 behavior preserved).
+
+
+def test_v030_masked_cross_ld_disjoint_twins_and_onesided_nan():
+    """Masked cross-LD recovers masked causals, preserves disjoint-twin CSs, and keeps the finite side of one-sided NaNs."""
+    rng = np.random.default_rng(77)
+    p = 60
+    R = 0.80 ** np.abs(np.arange(p)[:, None] - np.arange(p)[None, :])
+    L = np.linalg.cholesky(R)
+    z1 = 12.0 * R[:, 25] + L @ rng.normal(size=p)
+    z2 = 10.0 * R[:, 25] + L @ rng.normal(size=p)
+    m1 = np.ones(p, dtype=bool); m2 = np.ones(p, dtype=bool); m2[25] = False
+    r_ma = apsidal.finemap_multi_ancestry([z1, z2], [R, R], masks=[m1, m2])
+    assert any(25 in cs["indices"] for cs in r_ma.credible_sets)
+
+    Rt = np.eye(40); Rt[10, 11] = Rt[11, 10] = 0.99
+    za = np.zeros(40); za[10] = 10.0
+    zb = np.zeros(40); zb[11] = 10.0
+    ma = np.ones(40, dtype=bool); ma[11] = False
+    mb = np.ones(40, dtype=bool); mb[10] = False
+    rt = apsidal.finemap_multi_ancestry([za, zb], [Rt, Rt], masks=[ma, mb])
+    assert len(rt.credible_sets) >= 1 and {10, 11}.issubset(set(rt.credible_sets[0]["indices"]))
+
+    R_nan = R.copy(); R_nan[25, 24] = np.nan
+    r_nan = apsidal.finemap_multi_ancestry([z1, z2], [R, R_nan], masks=[m1, m2])
+    assert abs(float(r_nan.mu[0, 25]) - float(r_ma.mu[0, 25])) < 1e-10
+
+
+def test_v030_coloc_indefinite_rankdef_and_both_orders_null():
+    """coloc stays finite with 0 warnings and bounded probe steps on indefinite/rank-deficient LD, and swaps symmetrically."""
+    import math, warnings
+    from apsidal import _coloc
+
+    orig_ser = _coloc._ser_step
+    steps = {"n": 0}
+    def counted_ser(*args, **kwargs):
+        steps["n"] += 1
+        return orig_ser(*args, **kwargs)
+
+    rng = np.random.default_rng(0)
+    R_ind = np.eye(1000)
+    R_ind[0, 1] = R_ind[1, 0] = 0.9
+    R_ind[0, 2] = R_ind[2, 0] = 0.9
+    R_ind[1, 2] = R_ind[2, 1] = -0.9
+    z1 = rng.normal(size=1000); z1[:3] = [15.0, -14.0, 13.0]
+    z2 = 0.5 * z1 + math.sqrt(0.75) * rng.normal(size=1000); z2[:3] = [15.0, -14.0, 13.0]
+    _coloc._ser_step = counted_ser
+    try:
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always", RuntimeWarning)
+            cr = apsidal.coloc(z1, z2, R_ind)
+        assert not [w for w in ws if issubclass(w.category, RuntimeWarning)]
+        assert steps["n"] <= 20
+        assert math.isfinite(cr.rho_overlap) and -1.0 < cr.rho_overlap < 1.0 and math.isfinite(cr.pp_h4)
+
+        R_rd = np.eye(200); R_rd[0, 1] = R_rd[1, 0] = 1.0
+        z1r = rng.normal(size=200); z1r[:2] = [10.1, -10.0]
+        z2r = rng.normal(size=200); z2r[:2] = [10.1, -10.0]
+        steps["n"] = 0
+        with warnings.catch_warnings(record=True) as ws2:
+            warnings.simplefilter("always", RuntimeWarning)
+            cr2 = apsidal.coloc(z1r, z2r, R_rd)
+        assert not [w for w in ws2 if issubclass(w.category, RuntimeWarning)]
+        assert steps["n"] <= 20
+        assert math.isfinite(cr2.rho_overlap) and math.isfinite(cr2.pp_h4)
+
+        # Note: multi-step PSD-projected coloc probe + sampling-noise weighting deferred to v0.4.0.
+    finally:
+        _coloc._ser_step = orig_ser
+
+    Ra = 0.7 ** np.abs(np.arange(80)[:, None] - np.arange(80)[None, :])
+    Rb = 0.85 ** np.abs(np.arange(80)[:, None] - np.arange(80)[None, :])
+    za = np.linalg.cholesky(Ra) @ rng.normal(size=80)
+    zb = np.linalg.cholesky(Rb) @ rng.normal(size=80)
+    c_ab = apsidal.coloc(za, zb, Ra, R2=Rb)
+    c_ba = apsidal.coloc(zb, za, Rb, R2=Ra)
+    assert abs(c_ab.pp_h4 - c_ba.pp_h4) < 1e-12 and abs(c_ab.pp_h0 - c_ba.pp_h0) < 1e-12
+    assert abs(c_ab.pp_h1 - c_ba.pp_h2) < 1e-12 and abs(c_ab.pp_h2 - c_ba.pp_h1) < 1e-12
+    assert abs(c_ab.pp_h3 - c_ba.pp_h3) < 1e-12
+    assert c_ab.pp_h4 < 0.05
+
+
+def test_v030_nullspace_rotation_and_permutation_invariance():
+    """_gauss_mle_ll is rotation-invariant on (0, tol_null], and all entrypoints are invariant to variant permutation."""
+    import pandas as pd
+    from apsidal import _finemap
+
+    lam = np.array([0.0, 0.05, 2.0])
+    q = np.array([1.0, 9.0, 4.0])
+    q_rot = np.array([5.0, 5.0, 4.0])
+    act = np.array([True, True, True])
+    ll1 = _finemap._gauss_mle_ll(lam, q, act, lam_min_raw=-0.1)[0]
+    ll2 = _finemap._gauss_mle_ll(lam, q_rot, act, lam_min_raw=-0.1)[0]
+    assert abs(ll1 - ll2) < 1e-12
+
+    rng = np.random.default_rng(77)
+    p = 60
+    R = 0.80 ** np.abs(np.arange(p)[:, None] - np.arange(p)[None, :])
+    L = np.linalg.cholesky(R)
+    z1 = 12.0 * R[:, 25] + L @ rng.normal(size=p)
+    z2 = 10.0 * R[:, 25] + L @ rng.normal(size=p)
+    m1 = np.ones(p, dtype=bool); m2 = np.ones(p, dtype=bool); m2[25] = False
+    perm = rng.permutation(p); inv = np.argsort(perm)
+    r_fm = apsidal.finemap(z1, R)
+    r_fm_p = apsidal.finemap(z1[perm], R[np.ix_(perm, perm)])
+    assert float(np.max(np.abs(r_fm.pip - r_fm_p.pip[inv]))) < 1e-8
+    r_ma = apsidal.finemap_multi_ancestry([z1, z2], [R, R], masks=[m1, m2])
+    r_ma_p = apsidal.finemap_multi_ancestry(
+        [z1[perm], z2[perm]], [R[np.ix_(perm, perm)], R[np.ix_(perm, perm)]], masks=[m1[perm], m2[perm]]
+    )
+    assert float(np.max(np.abs(r_ma.pip - r_ma_p.pip[inv]))) < 1e-8
+    cr = apsidal.coloc(z1, z2, R)
+    cr_p = apsidal.coloc(z1[perm], z2[perm], R[np.ix_(perm, perm)])
+    assert abs(cr.pp_h4 - cr_p.pp_h4) < 1e-8 and abs(cr.rho_overlap - cr_p.rho_overlap) < 1e-8
+    pos = np.arange(10_000, 10_000 + p * 1000, 1000, dtype=np.float64)
+    genes = pd.DataFrame({
+        "gene_id": ["G1", "G2"], "gene_name": ["G1", "G2"],
+        "tss": [35_000.0, 55_000.0], "start": [34_000.0, 54_000.0], "end": [38_000.0, 58_000.0],
+    })
+    lg = {g["gene_id"]: g["posterior"] for g in apsidal.link_genes(r_fm, pos, genes)["gene_scores"]}
+    lg_p = {g["gene_id"]: g["posterior"] for g in apsidal.link_genes(r_fm_p, pos[perm], genes)["gene_scores"]}
+    assert max(abs(lg[k] - lg_p[k]) for k in lg) < 1e-8

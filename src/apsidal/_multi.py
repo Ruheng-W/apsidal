@@ -159,6 +159,7 @@ def _extract_mv_cs(
     q_active: list[float],
     coverage: float,
     lbf_min: float,
+    fin_masks: list[np.ndarray] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract purity-filtered credible sets across ancestries (max pairwise |r| across ancestries)."""
     css: list[dict[str, Any]] = []
@@ -187,11 +188,15 @@ def _extract_mv_cs(
             # Pairwise maximum |r| across ancestries where both variants are present
             sub_max = np.zeros((len(idx), len(idx)), dtype=np.float64)
             idx_arr = np.array(idx, dtype=np.int64)
-            for R_m, mask_m in zip(R_list, masks):
+            for m_i, (R_m, mask_m) in enumerate(zip(R_list, masks)):
                 present = mask_m[idx_arr]
                 if not np.any(present):
                     continue
-                both = np.outer(present, present)
+                if fin_masks is not None:
+                    fin_sub = fin_masks[m_i][np.ix_(idx_arr, idx_arr)]
+                    both = (present[:, None] | present[None, :]) & fin_sub
+                else:
+                    both = np.outer(present, present)
                 sub_m = np.abs(R_m[np.ix_(idx_arr, idx_arr)])
                 sub_max = np.where(both, np.maximum(sub_max, sub_m), sub_max)
             np.fill_diagonal(sub_max, 1.0)
@@ -297,8 +302,17 @@ def _solve_multi_core(
             raise ValueError("masks length mismatch")
         mask_arrs = [np.asarray(m, dtype=bool) for m in masks]
 
+    for m in range(M):
+        if mask_arrs[m].shape != (p,):
+            raise ValueError(f"Mask {m} shape mismatch")
+    any_obs = np.logical_or.reduce(mask_arrs)
+
     R_full_list: list[np.ndarray] = []
+    R_fin_list: list[np.ndarray] = []
     specs: list[SpectralLD | None] = []
+    lam_clean_list: list[np.ndarray] = []
+    lam_iso_list: list[np.ndarray] = []
+    cross_list: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = []
     uz_list: list[np.ndarray] = []
     flip_prob = np.zeros(p, dtype=np.float64)
     outlier_prob = np.zeros(p, dtype=np.float64)
@@ -309,11 +323,14 @@ def _solve_multi_core(
         if zm.shape != (p,) or Rm.shape != (p, p):
             raise ValueError(f"Ancestry {m} shape mismatch")
         mk = mask_arrs[m]
-        if mk.shape != (p,):
-            raise ValueError(f"Mask {m} shape mismatch")
         if int(np.sum(mk)) == 0:
             R_full_list.append(np.eye(p))
+            R_fin_list.append(np.eye(p, dtype=bool))
             specs.append(None)
+            empty_l = np.zeros(0)
+            lam_clean_list.append(empty_l)
+            lam_iso_list.append(empty_l)
+            cross_list.append(None)
             uz_list.append(np.zeros(0))
             continue
         z_sub, R_sub = validate_z_R(zm[mk], Rm[np.ix_(mk, mk)])
@@ -324,11 +341,38 @@ def _solve_multi_core(
         z_eff, fp_m, op_m, _, _, _ = _clean_z_bayesian(spec, z_sub, uz_raw, use_native=use_native, n_threads=n_threads)
         flip_prob[mk] = np.maximum(flip_prob[mk], fp_m)
         outlier_prob[mk] = np.maximum(outlier_prob[mk], op_m)
-        R_sym = 0.5 * (Rm + Rm.T)
-        R_sym = np.where(np.isfinite(R_sym), R_sym, 0.0)
+        f1 = np.isfinite(Rm)
+        f2 = f1.T
+        r1 = np.where(f1, Rm, 0.0)
+        # Preserve the finite side when only one triangle entry of a cross-LD pair is NaN
+        R_sym = np.where(f1 & f2, 0.5 * (r1 + r1.T), np.where(f1, r1, r1.T))
+        np.clip(R_sym, -1.0, 1.0, out=R_sym)
         np.fill_diagonal(R_sym, 1.0)
+        fin_pair = f1 | f2
+        np.fill_diagonal(fin_pair, True)
         R_full_list.append(R_sym)
+        R_fin_list.append(fin_pair)
         specs.append(spec)
+        tol_m = max(1e-6 * max(1e-12, float(np.max(spec.lam))), 4.0 * max(0.0, -spec.lam_min_raw))
+        lm_m = np.where((spec.lam > tol_m) | spec.is_isolated, spec.lam, 0.0)
+        lam_iso_list.append(lm_m)
+        miss = any_obs & (~mk)
+        entry = None
+        if np.any(miss):
+            R_cross = R_sym[np.ix_(mk, miss)]
+            if np.any(R_cross != 0.0):
+                G_miss = spec.U.T @ R_cross
+                pos_l = lm_m > 0.0
+                G_miss[~pos_l, :] = 0.0
+                if np.any(pos_l):
+                    r2_schur = np.sum((G_miss[pos_l, :] * G_miss[pos_l, :]) / lm_m[pos_l, None], axis=0)
+                    over = r2_schur > 1.0
+                    if np.any(over):
+                        G_miss[:, over] /= np.sqrt(r2_schur[over])[None, :]
+                if np.any(G_miss != 0.0):
+                    entry = (miss, G_miss, G_miss * G_miss)
+        cross_list.append(entry)
+        lam_clean_list.append(lm_m if entry is not None else spec.lam)
         uz_list.append(spec.U.T @ z_eff)
 
     if n_list is not None and len(n_list) == M and all(x is not None and float(x) > 0 for x in n_list):
@@ -351,33 +395,54 @@ def _solve_multi_core(
             s2, sm, t2 = _estimate_noise_params(spec.lam, uz_list[m] ** 2, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
             sigma2s[m], s_miss[m], tau2s[m] = s2, sm, t2
 
-    def build_suff() -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
+    def build_suff() -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
         a_mat = np.zeros((M, p), dtype=np.float64)
         w_list: list[np.ndarray] = []
         d_list: list[np.ndarray] = []
+        inv_d_list: list[np.ndarray] = []
         for m, spec in enumerate(specs):
             if spec is None:
                 w_list.append(np.zeros(0))
                 d_list.append(np.zeros(0))
+                inv_d_list.append(np.zeros(0))
                 continue
-            lm_m = np.where((spec.lam > max(1e-6 * max(1e-12, float(np.max(spec.lam))), 4.0 * max(0.0, -spec.lam_min_raw))) | spec.is_isolated, spec.lam, 0.0)
-            d = spectral_variance(spec.lam, sigma2s[m], s_miss[m], tau2s[m])
-            d = apply_isolated_ld_variance(spec, d, lm_m, uz_list[m], sigma2s[m], s_miss[m])
+            lm_m = lam_clean_list[m]
+            d = spectral_variance(lm_m, sigma2s[m], s_miss[m], tau2s[m])
+            d = apply_isolated_ld_variance(spec, d, lam_iso_list[m], uz_list[m], sigma2s[m], s_miss[m])
             inv_d = 1.0 / d
-            a_sub = spec.U2 @ ((spec.lam * spec.lam) * inv_d)
-            a_mat[m, mask_arrs[m]] = a_sub
-            w_list.append(spec.lam * inv_d)
+            a_mat[m, mask_arrs[m]] = spec.U2 @ ((lm_m * lm_m) * inv_d)
+            cr = cross_list[m]
+            if cr is not None:
+                miss, _, G2 = cr
+                a_mat[m, miss] = inv_d @ G2
+            w_list.append(lm_m * inv_d)
             d_list.append(d)
-        return a_mat, w_list, d_list
+            inv_d_list.append(inv_d)
+        return a_mat, w_list, d_list, inv_d_list
 
-    def build_c(ur_list: list[np.ndarray], w_list: list[np.ndarray]) -> np.ndarray:
+    def build_c(ur_list: list[np.ndarray], w_list: list[np.ndarray], inv_d_list: list[np.ndarray]) -> np.ndarray:
         c_mat = np.zeros((M, p), dtype=np.float64)
         for m, spec in enumerate(specs):
             if spec is not None:
                 c_mat[m, mask_arrs[m]] = spec.U @ (w_list[m] * ur_list[m])
+                cr = cross_list[m]
+                if cr is not None:
+                    miss, Gm, _ = cr
+                    c_mat[m, miss] = (inv_d_list[m] * ur_list[m]) @ Gm
         return c_mat
 
-    a_mat, w_list, d_list = build_suff()
+    def project_vec(m: int, v_full: np.ndarray) -> np.ndarray:
+        spec = specs[m]
+        assert spec is not None
+        mk = mask_arrs[m]
+        out_u = lam_clean_list[m] * (spec.U.T @ v_full[mk])
+        cr = cross_list[m]
+        if cr is not None:
+            miss, Gm, _ = cr
+            out_u = out_u + Gm @ v_full[miss]
+        return out_u
+
+    a_mat, w_list, d_list, inv_d_list = build_suff()
     ur_list = [u.copy() for u in uz_list]
 
     alphas: list[np.ndarray] = []
@@ -401,24 +466,38 @@ def _solve_multi_core(
             if spec is None:
                 continue
             mk = mask_arrs[m]
-            al_s = [a[mk] for a in alphas]
-            mu_s = [mm[m, mk] for mm in mu_mats]
-            m2_s = [mm2[m, mk] for mm2 in mu2_mats]
-            q_s, ur_s = _compute_expected_spectral_energy(spec.U, spec.U2, spec.lam, uz_list[m], al_s, mu_s, m2_s)
+            lm_m = lam_clean_list[m]
+            cr = cross_list[m]
+            if cr is None or not alphas:
+                al_s = [a[mk] for a in alphas]
+                mu_s = [mm[m, mk] for mm in mu_mats]
+                m2_s = [mm2[m, mk] for mm2 in mu2_mats]
+                q_s, ur_s = _compute_expected_spectral_energy(spec.U, spec.U2, lm_m, uz_list[m], al_s, mu_s, m2_s)
+            else:
+                miss, Gm, G2 = cr
+                ur_s = uz_list[m].copy()
+                var_k = np.zeros_like(ur_s)
+                lm2 = lm_m * lm_m
+                for al_c, mm_c, mm2_c in zip(alphas, mu_mats, mu2_mats):
+                    eg = lm_m * (spec.U.T @ (al_c[mk] * mm_c[m, mk])) + Gm @ (al_c[miss] * mm_c[m, miss])
+                    eg2 = lm2 * (spec.U2.T @ (al_c[mk] * mm2_c[m, mk])) + G2 @ (al_c[miss] * mm2_c[m, miss])
+                    ur_s = ur_s - eg
+                    var_k = var_k + np.maximum(eg2 - eg * eg, 0.0)
+                q_s = ur_s * ur_s + var_k
             ur_list[m] = ur_s
             s2_n, sm_n, t2_n = _estimate_noise_params(spec.lam, q_s, allow_tau=allow_tau, robust_sigma=robust_sigma, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
             nd = max(
                 nd,
                 abs(s2_n - sigma2s[m]) / max(1.0, sigma2s[m])
                 + abs(sm_n - s_miss[m])
-                + abs(t2_n - tau2s[m]) / max(1.0, tau2s[m]),
+                + abs(t2_n - tau2s[m]) / max(1.0, tau2s[m])
             )
             sigma2s[m], s_miss[m], tau2s[m] = s2_n, sm_n, t2_n
         return nd
 
     # Sequential growth
     for _ in range(max_comp):
-        c_mat = build_c(ur_list, w_list)
+        c_mat = build_c(ur_list, w_list, inv_d_list)
         al, mm, mm2, lv, lm, vl, rl = _mv_ser_step(a_mat, c_mat, scale_vec, lp)
         if vl <= 0.0 or lm <= lbf_enter:
             break
@@ -431,11 +510,10 @@ def _solve_multi_core(
         rhos.append(rl)
         for m, spec in enumerate(specs):
             if spec is not None:
-                mk = mask_arrs[m]
-                ur_list[m] = ur_list[m] - spec.lam * (spec.U.T @ (al[mk] * mm[m, mk]))
+                ur_list[m] = ur_list[m] - project_vec(m, al * mm[m])
         n_iter += 1
         refresh_noise(allow_tau=False, robust_sigma=True)
-        a_mat, w_list, d_list = build_suff()
+        a_mat, w_list, d_list, inv_d_list = build_suff()
 
     # Joint IBSS refinement
     for _ in range(50):
@@ -444,9 +522,8 @@ def _solve_multi_core(
         for l_idx in range(len(alphas)):
             for m, spec in enumerate(specs):
                 if spec is not None:
-                    mk = mask_arrs[m]
-                    ur_list[m] = ur_list[m] + spec.lam * (spec.U.T @ (alphas[l_idx][mk] * mu_mats[l_idx][m, mk]))
-            c_mat = build_c(ur_list, w_list)
+                    ur_list[m] = ur_list[m] + project_vec(m, alphas[l_idx] * mu_mats[l_idx][m])
+            c_mat = build_c(ur_list, w_list, inv_d_list)
             al_n, mm_n, mm2_n, lv_n, lm_n, vl_n, rl_n = _mv_ser_step(a_mat, c_mat, scale_vec, lp)
             max_diff = max(max_diff, float(np.max(np.abs(al_n - alphas[l_idx]))))
             alphas[l_idx] = al_n
@@ -458,8 +535,7 @@ def _solve_multi_core(
             rhos[l_idx] = rl_n
             for m, spec in enumerate(specs):
                 if spec is not None:
-                    mk = mask_arrs[m]
-                    ur_list[m] = ur_list[m] - spec.lam * (spec.U.T @ (al_n[mk] * mm_n[m, mk]))
+                    ur_list[m] = ur_list[m] - project_vec(m, al_n * mm_n[m])
 
         keep = [i for i, vl in enumerate(vs) if vl > 0.0 and lbfs[i] > 1e-6]
         if len(keep) < len(alphas):
@@ -473,7 +549,7 @@ def _solve_multi_core(
             max_diff = max(max_diff, 1e-2)
 
         nd = refresh_noise()
-        a_mat, w_list, d_list = build_suff()
+        a_mat, w_list, d_list, inv_d_list = build_suff()
         if max_diff < 1e-4 and nd < 1e-3:
             converged = True
             break
@@ -510,7 +586,7 @@ def _solve_multi_core(
         pip = np.zeros(p)
         beta_mean = np.zeros(p)
 
-    css = _extract_mv_cs(R_full_list, mask_arrs, alphas, lbfs, vs, q_active, float(coverage), log_prior_odds)
+    css = _extract_mv_cs(R_full_list, mask_arrs, alphas, lbfs, vs, q_active, float(coverage), log_prior_odds, fin_masks=R_fin_list)
 
     return FineMapResult(
         pip=pip,

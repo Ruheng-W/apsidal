@@ -1,4 +1,4 @@
-# APSIDAL Mathematical Specification (v0.2.1)
+# APSIDAL Mathematical Specification (v0.3.0)
 
 APSIDAL exposes **zero statistical tuning knobs** in its public API. It is not strictly constant-free: every remaining internal constant is derived from an analytical distribution, standard statistical convention, numerical tolerance, or empirical design choice, and is audited in Section 9.
 
@@ -49,7 +49,7 @@ There is no `s > 0` threshold gate: `w_mis = 0` identically at `s = 0` even when
 
 1. Estimate a robust baseline `(sigma^2_0, s_rob)` using the Phase-1 Student-t spectral estimator and bisection on `[2e-3, 0.95]` for the root `s_rob` where the median tagged-SNP leave-one-out chi-squared (`r^2_loo > 0.29`, scaled precision diagonal `sigma^2 * P_{jj} > 1.4` (10 bisection steps; requires at least 5 tagged variants)) matches `1.05 * 0.454936423119572` (5% margin above the analytical `chi^2_1` median).
 2. Run sequential, tie-safe 4-state leave-one-out coordinate repair (`clean`, `allele flip`, `outlier spike`, `true causal`) with per-SNP contamination priors `pi_f = pi_o = 0.002`, causal-state protection prior `pi_c = min(0.02, 2 / p)` with variance floor `V_c >= 16.0`, outlier variance `V_out = max(36, q99(z^2))`, and at most `max(1, p // 5)` sequential repair steps per pass. Ranking by unsaturated log-odds with symmetric damping `1 / (1 + sum_{k != j} |R_{jk}|)` over exact ties prevents cascading false outliers across LD neighbors. Whenever pass 1 modifies at least one entry (`max |z_c1 - z| > 1e-8`), a second sequential pass is also evaluated and exact-Jacobian `log_BF` selects the higher-evidence candidate.
-3. Score candidate repaired `z_c` against raw `z` on the union of their active spectral masks via exact 3-component Gaussian profile-ML log-likelihood minus the observed-data outlier Jacobian:
+3. Score candidate repaired `z_c` against raw `z` on the union of their active spectral masks via 3-component Gaussian profile-ML log-likelihood with a one-sided pooled nullspace variance floor (evaluated on `lam_pool` and `q_pool[active]` with `ker(R)` variance floored by `max(1e-10, q0_bar)` when the union active mask includes nullspace modes) minus the observed-data outlier Jacobian:
 
 ```
 log_BF = ell(z_c) - ell(z) - (k_f + k_o) * (log(max(2, p)) + log(500))
@@ -76,7 +76,7 @@ On the positive LD subspace `lam_clean = where(lam > tol_lam_loc, lam, 0)` with 
 
 ## 5. Multi-Ancestry Fine-Mapping (`_multi.py`)
 
-`finemap_multi_ancestry` shares the causal indicator `gamma_l` across `M` ancestries while maintaining per-ancestry spectral mismatch `(sigma^2_m, s_m, tau^2_m)` and optional per-ancestry variant masks (zeroing masked sufficient statistics). Conditional on `gamma_l = j`, the sample-size-scaled ancestral effect vector follows a correlated heterogeneous prior `W = v_sh s s^T + v_in diag(s^2)` searched over `rho_grid = [0.0, 0.4, 0.75, 0.95]` (`v_sh = rho * v`, `v_in = (1 - rho) * v`), evaluated in `O(M p)` via the Woodbury identity and matrix determinant lemma. `FineMapResult.elbo` records the sum of positive component log-BFs. When `annotations` is supplied, runs 2 fixed ARD empirical-Bayes iterations on `res.pip`.
+`finemap_multi_ancestry` shares the causal indicator `gamma_l` across `M` ancestries while maintaining per-ancestry spectral mismatch `(sigma^2_m, s_m, tau^2_m)` and optional per-ancestry variant masks. For any variant masked in ancestry `m` yet observed in at least one other ancestry, projects its cross-LD column onto ancestry `m`'s active eigenbasis via `G_miss = U_m^T R_m[O_m, miss]` (enforcing the exact PSD Schur bound `r_Schur^2 <= 1`, symmetrizing with finite-side preservation on one-sided `NaN`s, using `lam_clean` on ancestries with active cross-LD projection, and purity filtering over all finite observed-or-cross-LD pairs). Note: masked rows/columns of `R_m` are now read and clipped to `[-1, 1]`; pass symmetric entries or `NaN` (not one-sided zeros) for missing cross-LD. Conditional on `gamma_l = j`, the sample-size-scaled ancestral effect vector follows a correlated heterogeneous prior `W = v_sh s s^T + v_in diag(s^2)` searched over `rho_grid = [0.0, 0.4, 0.75, 0.95]` (`v_sh = rho * v`, `v_in = (1 - rho) * v`), evaluated in `O(M p)` via the Woodbury identity and matrix determinant lemma. `FineMapResult.elbo` records the sum of positive component log-BFs. When `annotations` is supplied, runs 2 fixed ARD empirical-Bayes iterations on `res.pip`.
 
 ## 6. Overlap-Adjusted Empirical-Bayes Colocalization (`_coloc.py`)
 

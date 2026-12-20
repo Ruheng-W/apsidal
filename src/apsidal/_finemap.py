@@ -517,10 +517,17 @@ def _extract_credible_sets(
 
 
 def _gauss_mle_ll(lam: np.ndarray, q: np.ndarray, active: np.ndarray, is_isolated: np.ndarray | None = None, lam_min_raw: float = 0.0, use_native: bool = True, n_threads: int = 1) -> tuple[float, float, float, float]:
-    """Return exact Gaussian profile log-likelihood (up to additive const) and (sigma2, s, tau2)."""
+    """Return Gaussian profile log-likelihood (with one-sided pooled ker(R) floor when active) and (sigma2, s, tau2)."""
+    lam_pool, q_pool, _ = pool_nullspace_energy(lam, q, lam_min_raw=lam_min_raw, is_isolated=is_isolated)
+    null_m = lam_pool == 0.0
     s2, s, t2 = _estimate_noise_params(lam, q, allow_tau=True, robust_sigma=False, is_isolated=is_isolated, lam_min_raw=lam_min_raw, use_native=use_native, n_threads=n_threads)
-    d = spectral_variance(lam[active], s2, max(s, 1e-5), t2)
-    ll = -0.5 * float(np.sum(np.log(d) + np.maximum(q[active], 0.0) / d))
+    d_full = spectral_variance(lam_pool, s2, max(s, 1e-5), t2)
+    if bool(np.any(active & null_m)):
+        q0_bar = max(1e-10, float(np.mean(q_pool[null_m])))
+        d_full = d_full.copy()
+        d_full[null_m] = np.maximum(d_full[null_m], q0_bar)
+    d = d_full[active]
+    ll = -0.5 * float(np.sum(np.log(d) + np.maximum(q_pool[active], 0.0) / d))
     return ll, s2, s, t2
 
 

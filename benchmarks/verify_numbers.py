@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify structural and numerical integrity of APSIDAL v0.2.1 benchmarks/numbers.json.
+"""Verify structural and numerical integrity of APSIDAL v0.3.0 benchmarks/numbers.json.
 
 This script checks the packaged provenance JSON for non-finite values, schema
 fields, and invariant counts. Re-running the full benchmark suite from scratch
@@ -27,15 +27,18 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.2.1"
+    assert data["version"] == "0.3.0"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
-    assert data["blind_v2"]["n_cases"] == 1073
+    for _sk in ("blind_v2", "blind_v3", "blind_v4", "blind_v5", "blind_v6", "blind_v7"):
+        assert data[_sk]["n_cases"] == 1073
     assert data["diagnostics"]["nan_count"] == 0
     assert data["diagnostics"]["inf_count"] == 0
-    assert data["verification"]["mutation_selftest"]["killed"] == 6
-    assert data["verification"]["real_gwas_null_total"]["total_hits"] == 0
-    assert data["verification"]["real_gwas_null_total"]["total_n"] == 117
+    assert data["verification"]["v030_open_kept_cliffs_count"] == 12
+    assert data["verification"]["v030_twin_reference_max_abs_pip_diff"] <= 1e-11
+    assert data["verification"]["v030_both_orders_coloc_null_100"]["fp"] == 0
+    assert data["verification"]["v030_synthetic_null_total_8splits_2400"]["v030"] == 28
+    assert data["verification"]["v030_real_gwas_null_total_117"]["v030"] == 0
     print(f"Verified {path} (v{data['version']}, dev_odd={data['dev_odd']['n_cases']}, blind_even={data['blind_even']['n_cases']})")
 
 
