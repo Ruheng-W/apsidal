@@ -2,6 +2,22 @@
 
 All notable changes to APSIDAL are documented in this file.
 
+## [0.2.2] - 2026-12-19
+
+### Fixed
+- **Multi-ancestry LD-neighbor corruption diagnostics (#1, @birnayt):** Reused the per-ancestry Bayesian-cleaned `flip_prob` and `outlier_prob` directly from `_clean_z_bayesian` instead of re-running single-shot `_corruption_estep` on unrepaired `z_raw`, preventing false-positive corruption cascades on clean LD neighbors and aligning with single-locus `finemap` (`src/apsidal/_multi.py`).
+- **Single-variant (`p = 1`) boundary and noise absorption (#2, @birnayt):** Returned `(1.0, 0.0, 0.0)` from `_estimate_noise_params` when `p <= 1` so single-variant loci cannot absorb signal into `sigma2`, and gated `_solve_single_locus` on `v1 > 0 and lbf_m > lbf_enter` to match `p >= 2` (`src/apsidal/_finemap.py`).
+- **Isolated eigenmodes under indefinite LD (#3, @birnayt):** Preserved isolated canonical unit-eigenvalue variants (`| is_isolated`) across `pool_nullspace_energy` and `active_spectral_mask` when a disconnected coupled block has a negative eigenvalue large enough to push the global tolerance above 1.0; leaves PSD LD matrices unchanged (`src/apsidal/_spectral.py`, `_finemap.py`, `_multi.py`, `_reference.py`).
+- **Deterministic credible-set deduplication (#4, @birnayt):** Processed credible-set deduplication in descending `(-lbf, -v, i)` order in both single- and multi-ancestry solvers (reordering all 7 per-component lists in lockstep in `_multi.py`) so stronger supersets do not leave overlapping weaker subsets behind (`src/apsidal/_finemap.py`, `_multi.py`).
+- **Non-finite evidence and PIP guards in `link_genes` (#5, @birnayt):** Raised `ValueError` on non-finite `pip` before clipping and skipped or zeroed non-finite (`NaN`, `±inf`, `pd.NA`) eQTL and chromatin-link inputs (`src/apsidal/_link.py`).
+- **Single-ancestry mask parity in `finemap_multi_ancestry` (#6, @birnayt):** Validated shapes and `len(masks) == 1` before masking for `M = 1` so masked-out `NaN`s are accepted consistently with `M >= 2`, while unmasked entries remain validated by `_solve_single_locus` (`src/apsidal/_multi.py`).
+
+### Added
+- 16 new regression tests across 6 test files covering #1–#6 (47 tests total).
+
+### Verification
+- Side-by-side real-LD 1000 Genomes GRCh38 benchmark (`dev_odd`, `blind_even`, `blind_v2`; 3,219 cases, 45 real GWAS loci, 117 real null blocks) matched v0.2.1 with 0 metric diffs (tolerance 1e-9), 0 per-locus diffs, 16/16 frozen gates passing on both `dev_odd` and `blind_even`, 0/117 real nulls, and 440.18 s vs 440.65 s total wall time.
+
 ## [0.2.1] - 2026-12-19
 
 ### Changed
