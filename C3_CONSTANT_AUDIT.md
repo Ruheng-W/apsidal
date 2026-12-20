@@ -176,3 +176,19 @@ All three disjoint 1,073-case 1000 Genomes GRCh38 suites (`dev_odd`, `blind_even
 | `_spectral.py:301, 339` | Nullspace `tol_q` | `1e-4, 1e-5` | `CLIFF/HEURISTIC` | Pre-existing `v0.2.2` hard switch (`q0_bar > tol_q`). On rank-deficient in-sample `K=12` (`n=100`, 40 loci), crossing `5e-5 -> 2e-4` switches active-mode inclusion (`v0.3.0` matches `v0.2.2` identically). | **ACCEPTED (OPEN — row #11):** Priority target for continuous nullspace marginalization in `v0.4.0`. |
 | `_spectral.py:291, 322`, `_finemap.py:666, 942`, `_multi.py:356`, `_reference.py:99` | Indefinite-LD floor multiplier | `4.0` | `CLIFF/HEURISTIC` | Pre-existing `v0.2.2` multiplier in `4.0 * max(0, -lam_min_raw)` (`0.0` on PSD LD). On indefinite banded LD (40 loci, `p=80`, causal-in-CS / mean PIP, 0/40 null FP in all cells): `lam_min=-0.068`: `1x 39/0.874, 2x 39/0.858, 4x 39/0.749, 8x 33/0.433`; `lam_min=-0.433`: `36/0.575, 33/0.397, 27/0.325, 2/0.052`; `lam_min=-0.527`: `27/0.517, 29/0.407, 18/0.284, 0/0.000`. | **ACCEPTED (OPEN — row #12):** Reclassified from Section C; replace with continuous eigenvalue-uncertainty floor in `v0.4.0`. |
 | `_finemap.py:526` | Pooled `q0_bar` floor | `1e-10` | `HARMLESS_FLAT` | Defensive, non-binding positive-variance floor in `_gauss_mle_ll` (`d_full >= 1e-5 * sigma2` already bounds `d_full[null_m]`). | Numerical guard |
+
+## v0.3.1 Update (2026-12-20) — Pure Matrix-Free Large-Locus Patch (`13` Open Cliffs)
+
+- **Open `CLIFF/HEURISTIC` rows: `13`** (`12` inherited unchanged from `v0.3.0`, plus **row `#13`** for the new default truncated sparse `max_rank = 64`). Typed AST numeric literal count (`src/apsidal/*.py`, excl. booleans): `1,152 -> 1,617` (**net `+465`**). `_link.py`, `_multi.py`, `_reference.py`, `_native.py`, and `_types.py` are **byte-identical** to `v0.3.0`.
+- **Updated line numbers for shifted pre-existing rows (values unchanged from `v0.3.0`):**
+  - `_coloc.py:44` (`p1`), `:49` (`p4_base`), `:78` (`min_modes = 10`, `if m < 10:`), `:365-366` / `:530-531` (`v_alt` `64.0` / `16.0..1e4`).
+  - `_spectral.py:765, 983` (`iso_mask` `1e-12`), `:1158, 1164, 1210, 1220` (`tol_q`), `:1145, 1188` (`4.0`).
+  - `_finemap.py:616` (`min_purity = 0.5`), `:1103, 1108` (`lbf_enter = 0.5`, incl. `p = 1` gate), `:891, 1216` (`4.0`).
+  - `_multi.py:168, 356, 458`, `_link.py:73-80`, `_reference.py:99` (unchanged).
+- **Row `#13` (NEW):** `_spectral.py:819` — default truncated sparse `max_rank = 64` (**ACCEPTED (OPEN — row #13)**; overridable via `prepare_spectral_ld(R, max_rank=...)` passed directly to `finemap()` / `coloc()`).
+- **Added `INFRA/TILE` constants (`v0.3.1`):** `_DENSE_MAX_P = 32768` (pre-copy dense guard), `6 * 8 * n_cpl^2` (CUDA VRAM guard), depth-3 thick-restart Block-Krylov `_subspace_eigh` (`oversample = 64`, `tol = 1e-8`, `max_iter = 200`, tie-group trim tol `1e-6 * scale`, rank-filter `1e-12 * gmax`), `1e-6` (`LinearOperator` 3-probe symmetry tol).
+
+### New Numerical Clamp Guard Exemption (`v0.3.1`)
+| Location | Symbol | Value | Class | Evidence | Disposition |
+|---|---|---:|---|---|---|
+| `_finemap.py:259` | `s_floor` | `0.001` | `DERIVED` | Pre-existing `1/(1 - s)` denominator guard carried into implicit-nullspace branch (`1e-3`). | **EXEMPT / ACCEPTED** |

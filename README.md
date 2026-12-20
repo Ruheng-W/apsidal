@@ -14,6 +14,7 @@ Out-of-sample LD references, allele flips, and polygenic backgrounds routinely c
 - **Pooled-nullspace allele-flip and outlier repair:** Model-averages sequential leave-one-out flip and outlier corrections using exact-Jacobian Bayes factors with rotation-invariant nullspace pooling.
 - **Masked-variant multi-ancestry cross-LD projection:** Projects variants masked in one ancestry onto its active eigenbasis via exact PSD-bounded cross-LD instead of zeroing their likelihood, improving masked-causal recall on imbalanced cohorts.
 - **Conditional-marginal empirical-Bayes colocalization and V2G linking:** Uses conditional residuals without inverting mismatched LD, single-step residual-probe overlap estimation (unchanged from v0.2.2), EM prior learning, and length-normalized V2G linking with optional INTAGLIO, nomos, and Isocline inputs.
+- **Matrix-free large-locus solver (new in v0.3.1, `finemap` and `coloc`):** Accepts `FactoredLD(X)` (n_ref by p, **exact** Gram eigendecomposition) and `scipy.sparse` or symmetric `LinearOperator` inputs (**truncated** leading rank-k approximation via depth-3 Block-Krylov, default rank 64, overridable via `prepare_spectral_ld(R, max_rank=...)`, relative Ritz residual at most 1e-8 or 200 restarts, reported in `diagnostics["sparse_ritz_residual"]`), without forming a dense p by p matrix (dense matrices with p >= 32,768 are rejected pre-copy; `finemap_multi_ancestry` takes dense arrays). All dense p < 32,768 results are bit-identical (0.0 diff) to v0.3.0.
 
 ## Installation
 
@@ -65,7 +66,7 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 
 | Method | Matched AUPRC | Matched Cov | K=12 Recall | OOS Cov | OOS AUPRC | Cross-Anc Cov | Corrupt Cov | Null Mean FPR | Polygenic FPR |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **APSIDAL 0.3.0** | 0.461 | 0.969 | 0.756 | 0.944 | 0.190 | 0.889 | 0.968 | 0.000 | 0.000 |
+| **APSIDAL 0.3.1** | 0.461 | 0.969 | 0.756 | 0.944 | 0.190 | 0.889 | 0.968 | 0.000 | 0.000 |
 | APSIDAL 0.2.1 | 0.461 | 0.969 | 0.756 | 0.944 | 0.191 | 0.889 | 0.968 | 0.000 | 0.000 |
 | APSIDAL 0.1.0 | 0.456 | 0.968 | 0.767 | 0.939 | 0.246 | 0.737 | 0.967 | 0.000 | 0.000 |
 | SuSiE-RSS 0.14.2 (L=10) | 0.448 | 0.887 | 0.594 | 0.138 | 0.058 | 0.069 | 0.128 | 0.163 | 0.960 |
@@ -73,7 +74,9 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 | SuSiE-RSS + kriging QC + est_s | 0.448 | 0.887 | 0.611 | 0.212 | 0.115 | 0.085 | 0.181 | 0.160 | 0.960 |
 | FINEMAP 1.4.2 (15/suite) | 0.453 | 0.944 | 0.667 | 0.268 | 0.113 | 0.107 | 0.095 | 0.389 | 0.800 |
 
-### Eight-Split Consistency: APSIDAL 0.3.0 vs v0.2.1/v0.2.2 (8,584 Cases)
+### Eight-Split Consistency: APSIDAL 0.3.1 vs v0.2.1/v0.2.2 (8,584 Cases)
+
+*All dense `p < 32,768` benchmarks and figures below are bit-identical (`0.0` diff) to v0.3.0.*
 
 Across all 8 splits, pooled-nullspace scoring lifts outlier AUROC to 1.000 (0.9996–0.9999 raw) on 6 splits while keeping matched, K=12, cross-ancestry (79/97 = 0.814 pooled), and synthetic null hits (28/2,400) identical. Odd, even, and v2 parenthetical baselines are v0.2.1 (0 diffs vs v0.2.2 on all 3,219 cases); v3–v7 are v0.2.2.
 
@@ -88,9 +91,9 @@ Across all 8 splits, pooled-nullspace scoring lifts outlier AUROC to 1.000 (0.99
 | Split v6 (47) | 0.487 (v0.2.2: 0.487) | 0.778 (v0.2.2: 0.778) | 0.950 (v0.2.2: 0.949) | 0.456 (v0.2.2: 0.448) | 0.917 (v0.2.2: 0.917) | 1.000 (v0.2.2: 0.954) | 6 (v0.2.2: 6) |
 | Split v7 (48) | 0.456 (v0.2.2: 0.456) | 0.683 (v0.2.2: 0.683) | 0.887 (v0.2.2: 0.887) | 0.463 (v0.2.2: 0.463) | 0.818 (v0.2.2: 0.818) | 1.000 (v0.2.2: 0.909) | 6 (v0.2.2: 6) |
 
-### Targeted Robustness Benchmarks (v0.2.2 vs APSIDAL 0.3.0)
+### Targeted Robustness Benchmarks (v0.2.2 vs APSIDAL 0.3.1)
 
-| Benchmark | v0.2.2 | APSIDAL 0.3.0 | Notes |
+| Benchmark | v0.2.2 | APSIDAL 0.3.1 | Notes |
 |---|---:|---:|---|
 | Masked cross-LD recovery, EAS (odd 30) | 8 | 17 | Out of 19 (v0.2.2) / 18 (v0.3.0) CSs |
 | Masked cross-LD recovery, AFR (odd 30) | 7 | 17 | Out of 20 (v0.2.2) / 18 (v0.3.0) CSs |
@@ -100,7 +103,7 @@ Across all 8 splits, pooled-nullspace scoring lifts outlier AUROC to 1.000 (0.99
 
 ### Colocalization, Multi-Ancestry, and Functional Priors (v2 Split)
 
-| Task / Metric | APSIDAL 0.3.0 | APSIDAL 0.1.0 | coloc.abf 5.2.3 | coloc.susie 5.2.3 |
+| Task / Metric | APSIDAL 0.3.1 | APSIDAL 0.1.0 | coloc.abf 5.2.3 | coloc.susie 5.2.3 |
 |---|---:|---:|---:|---:|
 | Balanced H3 vs H4 AUROC (FPR) | 1.000 (0.000) | 1.000 (0.000) | 1.000 (0.000) | 1.000 (0.000) |
 | Multi-signal K=2 vs K=2 AUROC (H4 TPR) | 1.000 (1.000) | 1.000 (1.000) | 0.827 (0.267) | 1.000 (0.933) |
@@ -109,7 +112,7 @@ Across all 8 splits, pooled-nullspace scoring lifts outlier AUROC to 1.000 (0.99
 | 4-trait exact cluster accuracy | 1.000 | 1.000 | — | — |
 | EB prior shift pi4 sparse to dense | 0.058 to 0.629 | 0.057 to 0.629 | — | — |
 
-Standalone 3-vs-3 colocalization tests (z=10, 40 seeds) give 0/40 FP at both r=0.44 and r=0.72. On v2 multi-ancestry loci (EUR, AFR, EAS), APSIDAL 0.3.0 achieves 0.978 coverage and 0.848 AUPRC; informative annotations add +0.126 AUPRC while shuffled annotations correlate at 1.0000.
+Standalone 3-vs-3 colocalization tests (z=10, 40 seeds) give 0/40 FP at both r=0.44 and r=0.72. On v2 multi-ancestry loci (EUR, AFR, EAS), APSIDAL 0.3.1 achieves 0.978 coverage and 0.848 AUPRC; informative annotations add +0.126 AUPRC while shuffled annotations correlate at 1.0000.
 
 ### Real Public GWAS and GTEx v8 Validation (1000G N=503 LD)
 
@@ -117,14 +120,14 @@ We evaluated GLGC lipids (N up to 1,320,016), rheumatoid arthritis (N=97,173), c
 
 | Split / Method | Median CS / Locus | Gold-Variant Recall | V2G Top-1 | V2G Top-3 | Real Null FPR |
 |---|---:|---:|---:|---:|---:|
-| v2 split (16 loci, 62 nulls) — **APSIDAL 0.3.0** | 1.0 | 0.500 | 0.688 | 1.000 | 0.000 |
+| v2 split (16 loci, 62 nulls) — **APSIDAL 0.3.1** | 1.0 | 0.500 | 0.688 | 1.000 | 0.000 |
 | v2 split — SuSiE-RSS 0.14.2 (L=10) | 5.5 | 0.500 | — | — | 0.000 |
 | v2 split — SuSiE-RSS + estimate_s_rss | 5.5 | 0.667 | — | — | 0.000 |
 | v2 split — Nearest TSS | — | — | 0.563 | 0.875 | — |
-| Even reg (15 loci, 31 nulls) — **APSIDAL 0.3.0** | 1.0 | 0.818 | 0.933 | 1.000 | 0.000 |
+| Even reg (15 loci, 31 nulls) — **APSIDAL 0.3.1** | 1.0 | 0.818 | 0.933 | 1.000 | 0.000 |
 | Even reg — SuSiE-RSS 0.14.2 / + est_s | 8.0 / 9.0 | 0.455 / 0.545 | — | — | 0.000 |
 | Even reg — Nearest TSS | — | — | 0.933 | 1.000 | — |
-| Odd dev (14 loci, 24 nulls) — **APSIDAL 0.3.0** | 1.0 | 0.900 | 0.929 | 0.929 | 0.000 |
+| Odd dev (14 loci, 24 nulls) — **APSIDAL 0.3.1** | 1.0 | 0.900 | 0.929 | 0.929 | 0.000 |
 | Odd dev — SuSiE-RSS 0.14.2 / + est_s | 6.5 / 9.0 | 0.700 / 0.900 | — | — | 0.000 |
 | Odd dev — Nearest TSS | — | — | 0.714 | 0.929 | — |
 
@@ -134,26 +137,27 @@ Adding GLGC East Asian and African cohorts in `finemap_multi_ancestry` sharpened
 
 ### Cold-Cache Runtime Scaling (Real 1000G LD, 8 CPU Threads, Paired 3x Mean)
 
-Interleaved 3x back-to-back runs of v0.2.2 and v0.3.0 on the exact same real 1000 Genomes LD matrices (8 CPU threads, cleared caches). Archived SuSiE-RSS 0.14.2 and H100 CUDA `eigh` parity timings are stored in [benchmarks/numbers.json](benchmarks/numbers.json).
+Interleaved 3x back-to-back runs of v0.3.0 and v0.3.1 on the exact same real 1000 Genomes LD matrices (8 CPU threads, cleared caches). Archived SuSiE-RSS 0.14.2 and H100 CUDA `eigh` parity timings are stored in [benchmarks/numbers.json](benchmarks/numbers.json).
 
-| Real 1000G Locus (p) | v0.2.2 Mean (3x) | APSIDAL 0.3.0 Mean (3x) | Ratio | SuSiE-RSS 0.14.2 (archived) |
+| Real 1000G Locus (p) | v0.3.0 Mean (3x) | APSIDAL 0.3.1 Mean (3x) | Ratio | SuSiE-RSS 0.14.2 (archived) |
 |---|---:|---:|---:|---:|
-| SORT1 (542) | 0.099 s | 0.075 s | 0.76x* | 0.208 s |
-| odd chr1 (2000) | 0.863 s | 0.851 s | 0.99x | 1.476 s |
-| odd chr (3000) | 1.501 s | 1.501 s | 1.00x | 2.685 s |
+| SORT1 (542) | 0.048 s | 0.049 s | 1.01x | 0.208 s |
+| odd chr1 (2000) | 0.526 s | 0.516 s | 0.98x | 1.476 s |
+| odd chr (3000) | 1.051 s | 1.036 s | 0.99x | 2.685 s |
+| FactoredLD 50,000 (n=250) | — | 2.56 s | — | — |
+| FactoredLD 50,000 (n=2,504) | — | 8.36 s | — | — |
+| Sparse banded 50,000 (bw=10) | — | 55.60 s | — | — |
 
-*SORT1 raw 3x means give 0.76x (0.0750 vs 0.0990 s), driven by one 0.152 s base run (other two: 0.077, 0.068 s); single-locus speed is unchanged (0.99x–1.00x at p=2,000–3,000). Isolated peak RSS at p=3,000 is 754.8 MiB (vs 754.9 MiB). Full 1,073-case suites (v3–v7) run 1.01x to 1.04x vs 3x v0.2.2 base means (108.3–116.5 s vs 107.1–114.8 s, all within the 4.3–6.0 s spread).
-
-In a single cold run at p=5,000 on 8 CPU threads, `finemap` runs in 4.98 s (1 `eigh`), same-LD `coloc` in 1.87 s (0 extra), 3-trait `coloc_multi` in 4.56 s (0 extra), and two-LD `coloc(R1, R2)` in 11.17 s (2 `eigh`).
+Isolated peak RSS at p=3,000 is 998.8 MiB (vs 998.6 MiB in v0.3.0, within spread). At p=50,000 (where a dense float64 matrix requires 20 GB and is rejected pre-copy above 32,768), standalone peak RSS (4 CPU threads) is 722 MB (`FactoredLD`, n=250), 7,070 MB (`FactoredLD`, n=2,504), and 843 MB (sparse banded, bw=10, `max_rank=64`, `ritz_residual=4.50e-6` at the 200-restart cap). At p=10,000 banded sparse in position order, depth-3 Block-Krylov converges to 1e-8 in 3.36–4.17 s (randomly permuted and flipped on 2 threads, it hits the 200-restart cap at 1.97e-8 for p=10,000 and 4.8e-4 for p=50,000, with 0/12 and 0/3 credible-set changes). In a single cold run at p=5,000 on 8 CPU threads, `finemap` runs in 4.98 s (1 `eigh`), same-LD `coloc` in 1.87 s (0 extra), 3-trait `coloc_multi` in 4.56 s (0 extra), and two-LD `coloc(R1, R2)` in 11.17 s (2 `eigh`).
 
 ## Honest Limitations
 
 - **Isolated (reference-monomorphic) variants:** A reference variant with no LD partners that tags a causal variant missing from the panel is reported as its own credible set under mismatched LD (39 of 40 in C3a; 40 of 40 in p_iso2 at p_cpl=600, unchanged from v0.2.2; calibrated mixed tag-vs-causal inference is planned for v0.4.0).
 - **Masked multi-ancestry LD inputs:** `finemap_multi_ancestry` now reads and clips masked rows and columns of `R_m` to `[-1, 1]`. Provide symmetric cross-LD entries or `NaN` placeholders rather than one-sided zeros.
 - **Dense causal signals and cross-ancestry LD:** At 5% to 10% causal density (e.g., k=50 in p=500), the infinitesimal term absorbs dense signals (0/150 in v0.3.0; under active work for v0.4.0). Prefer `finemap_multi_ancestry` across ancestries and windows of at least 20 variants (`p >= 20`).
-- **Unit-variance `coloc` and fixed V2G weights:** Conditional-marginal colocalization assumes marginally unit-variance z-scores (like coloc.abf), and `link_genes` uses fixed channel weights. Dense float64 `eigh` scales as O(p^3); partition regions larger than 5,000 to 10,000 variants.
+- **Unit-variance `coloc` and fixed V2G weights:** Conditional-marginal colocalization assumes marginally unit-variance z-scores (like coloc.abf), and `link_genes` uses fixed channel weights. Dense float64 `eigh` scales as O(p^3) and is rejected pre-copy for `p >= 32,768`; use `FactoredLD(X)` for an exact large-locus solve, or `scipy.sparse` / `LinearOperator` via `prepare_spectral_ld(R, max_rank=...)` for a truncated leading rank-`k` approximation (pooling remaining eigenvalues into one scalar `lam_tail` can reduce recall on full-rank decaying spectra, large banded loci may hit the 200-restart cap, and because only leading eigenpairs are computed, negative eigenvalues are unseen and `diagnostics["lam_min_raw"]` reports the smallest retained eigenvalue; on inflated-noise truncated spectra the initial robust scale can underestimate leading-mode variance by ~0.55–0.62x before Phase-2 converges near dense, with 0/376 null false calls observed).
 - **Colocalization on mismatched or indefinite LD:** Colocalization (`_coloc.py`) is unchanged from v0.2.2. Its single-step overlap probe leaves mean abs rho 0.514 on 2-signal empty-fit out-of-sample pairs and 46 of 500 false H4 calls on strongly inflated overlap nulls; on severely non-PSD LD matrices where `4 * |lam_min_raw|` pools a coupled block, outputs remain finite with zero warnings while pooled outlier-repair scores vary with isolated noise. The multi-step probe with scale-invariant LD-fidelity weighting is planned for v0.4.0.
-- **Open constant cliffs:** 12 open rows (covering ~28 numeric literals, including two reclassified v0.2.2 constants: tol_q and 4.0) remain tracked as open cliffs in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md) (3 single-locus `coloc()` defaults are accepted as declared priors to expose in v0.4.0).
+- **Open constant cliffs:** 13 open rows (12 inherited from v0.3.0 plus default truncated sparse `max_rank = 64`) remain tracked in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
 
 See [METHOD.md](METHOD.md) for exact equations and [CLAIM.md](CLAIM.md) for verified contracts and split provenance.
 

@@ -71,13 +71,15 @@ def _estimate_rho_overlap(
     1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
     """
     U, lam = spec.U, spec.lam
+    if lam.size == 0:
+        return 0.0
     pos = lam > 1e-6 * max(1.0, float(np.max(lam)))
     m = int(np.sum(pos))
     if m < 10:
         return 0.0
 
-    r1 = z1 - spec.R @ fit1.beta_mean
-    r2 = z2 - spec.R @ fit2.beta_mean
+    r1 = z1 - spec.rmatvec(fit1.beta_mean)
+    r2 = z2 - spec.rmatvec(fit2.beta_mean)
     s2_1, s_1 = max(1e-12, fit1.sigma2), fit1.s_mismatch
     s2_2, s_2 = max(1e-12, fit2.sigma2), fit2.s_mismatch
     d1 = spectral_variance(lam, s2_1, s_1, fit1.tau2_inf)
@@ -162,7 +164,7 @@ def _pair_lbfs_independent(
 
 
 def _pair_lbfs_overlap_marginal(
-    R_sym: np.ndarray,
+    R_sym: np.ndarray | SpectralLD,
     r1: np.ndarray,
     r2: np.ndarray,
     a1: np.ndarray,
@@ -229,14 +231,17 @@ def _pair_lbfs_overlap_marginal(
 
     # Evaluate exact full p x p for p <= 2048; top-512 candidates per trait above 2048
     k_top = p if p <= 2048 else min(p, 512)
+    is_spec_r = isinstance(R_sym, SpectralLD)
     if k_top == p:
         idx1 = np.arange(p, dtype=np.int64)
         idx2 = idx1
-        A12_sub = ((-inv_1m * rho) * R_sym) * (sa1[:, None] * sa2[None, :])
+        r_blk = (R_sym.R if R_sym.R is not None else R_sym.submatrix(idx1, idx2)) if is_spec_r else R_sym
+        A12_sub = ((-inv_1m * rho) * r_blk) * (sa1[:, None] * sa2[None, :])
     else:
         idx1 = np.argsort(-(lp1 + lv1), kind="mergesort")[:k_top].astype(np.int64)
         idx2 = np.argsort(-(lp2 + lv2), kind="mergesort")[:k_top].astype(np.int64)
-        A12_sub = ((-inv_1m * rho) * R_sym[np.ix_(idx1, idx2)]) * (sa1[idx1][:, None] * sa2[idx2][None, :])
+        r_blk = R_sym.submatrix(idx1, idx2) if is_spec_r else R_sym[np.ix_(idx1, idx2)]
+        A12_sub = ((-inv_1m * rho) * r_blk) * (sa1[idx1][:, None] * sa2[idx2][None, :])
 
     m11 = np.ascontiguousarray(m11_all[idx1], dtype=np.float64)
     m22 = np.ascontiguousarray(m22_all[idx2], dtype=np.float64)
@@ -305,11 +310,21 @@ def _extract_conditional_marginal_comps(
     comps: list[tuple[np.ndarray, float, np.ndarray, np.ndarray]] = []
     if L > 0:
         b_all = fit.alpha * fit.mu  # (L, p)
-        rb_all = (spec.R @ b_all.T).T  # (L, p)
+        rb_all = spec.rmatmat(b_all.T).T  # (L, p)
         rb_tot = np.sum(rb_all, axis=0)
         if L > 1:
-            r_sq = spec.R * spec.R
-            var_comp = np.maximum((r_sq @ (fit.alpha * fit.mu2).T).T - rb_all * rb_all, 0.0)
+            if spec.R is not None:
+                r_sq = spec.R * spec.R
+                var_comp = np.maximum((r_sq @ (fit.alpha * fit.mu2).T).T - rb_all * rb_all, 0.0)
+            else:
+                am2 = fit.alpha * fit.mu2
+                var_comp = np.zeros((L, p), dtype=np.float64)
+                for l_i in range(L):
+                    nz = np.flatnonzero(fit.alpha[l_i] > 1e-12)
+                    if nz.size > 0:
+                        cols = spec.columns(nz)
+                        e2 = (cols * cols) @ am2[l_i, nz]
+                        var_comp[l_i] = np.maximum(e2 - rb_all[l_i] * rb_all[l_i], 0.0)
             var_tot = np.sum(var_comp, axis=0)
         else:
             var_comp = None
@@ -377,7 +392,7 @@ def _compute_pair_components(
         for lv2, v2, r2, a2 in c2_list:
             if use_overlap:
                 lbf5, jh4 = _pair_lbfs_overlap_marginal(
-                    spec1.R, r1, r2, a1, a2, v1, v2, rho, lp1, lp2,
+                    spec1, r1, r2, a1, a2, v1, v2, rho, lp1, lp2,
                     backend=backend, n_threads=n_threads,
                 )
             else:

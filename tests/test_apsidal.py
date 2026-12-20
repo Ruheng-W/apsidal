@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.3.0"
+    assert apsidal.__version__ == "0.3.1"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -798,3 +798,76 @@ def test_v030_nullspace_rotation_and_permutation_invariance():
     lg = {g["gene_id"]: g["posterior"] for g in apsidal.link_genes(r_fm, pos, genes)["gene_scores"]}
     lg_p = {g["gene_id"]: g["posterior"] for g in apsidal.link_genes(r_fm_p, pos[perm], genes)["gene_scores"]}
     assert max(abs(lg[k] - lg_p[k]) for k in lg) < 1e-8
+
+
+def test_v031_sparse_rank_weighted_median_continuity():
+    """Exact weighted median across kept + pooled tail avoids the n_pos == n_imp_pos_act cliff."""
+    import scipy.sparse as sp
+    from apsidal import _spectral
+
+    p = 300
+    offs = list(range(-8, 9))
+    R = sp.diags([np.full(p - abs(k), 0.75 ** abs(k)) for k in offs], offs, shape=(p, p), format="csr")
+    Rd = R.toarray()
+    ev, eu = np.linalg.eigh(Rd)
+    L = (eu * np.sqrt(np.maximum(ev, 0.0))) @ eu.T
+    rng = np.random.default_rng(4242)
+    beta = np.zeros(p)
+    beta[[80, 210]] = [7.5, -7.5]
+    z = Rd @ beta + np.sqrt(1.6) * (L @ rng.standard_normal(p))
+    _spectral.clear_ld_cache()
+    r150 = apsidal.finemap(z, apsidal.prepare_spectral_ld(R, max_rank=150), backend="numpy")
+    _spectral.clear_ld_cache()
+    r151 = apsidal.finemap(z, apsidal.prepare_spectral_ld(R, max_rank=151), backend="numpy")
+    assert abs(r151.sigma2 - r150.sigma2) < 0.05, f"rank 150->151 jump: {r150.sigma2} vs {r151.sigma2}"
+    assert "sparse_ritz_residual" in r150.diagnostics
+    rd = apsidal.finemap(z, Rd, backend="numpy")
+    assert "sparse_ritz_residual" not in rd.diagnostics
+
+
+
+def test_v031_sparse_tied_eigenvalue_pooling():
+    """Tied positive-eigenvalue pooling makes robust_sigma scale invariant to basis rotation in tied pairs."""
+    from apsidal import _finemap
+
+    lam = np.array([0.8, 0.8, 1.5, 1.5, 2.5, 2.5, 4.0, 4.0, 6.0, 6.0], dtype=np.float64)
+    q_a = np.array([1.2, 0.2, 3.0, 0.1, 0.5, 4.5, 2.2, 0.4, 1.0, 5.0], dtype=np.float64)
+    # Orthogonal 45-degree rotation inside every tied pair redistributes energy without changing pair means
+    q_b = np.repeat(0.5 * (q_a[0::2] + q_a[1::2]), 2)
+    iso = np.zeros(lam.shape[0], dtype=bool)
+    sa = _finemap._estimate_noise_params(lam, q_a, allow_tau=False, robust_sigma=True, is_isolated=iso, n_null_implicit=2, q_null_implicit=0.4, lam_tail=0.2)
+    sb = _finemap._estimate_noise_params(lam, q_b, allow_tau=False, robust_sigma=True, is_isolated=iso, n_null_implicit=2, q_null_implicit=0.4, lam_tail=0.2)
+    assert abs(sa[0] - sb[0]) < 1e-12, f"tied-group robust_sigma not rotation-invariant: {sa[0]} vs {sb[0]}"
+
+
+def test_v031_sparse_tied_group_chi2_median_above_08p():
+    """Pooled tied eigen-groups at max_rank > 0.8*p scale by exact chi2_m / m median, matching dense."""
+    import scipy.sparse as sp
+    from apsidal import _finemap, _spectral
+
+    s2_599, s2_dense = [], []
+    for sd in range(6):
+        rng = np.random.default_rng(7000 + sd)
+        blks = []
+        for _ in range(15):
+            rho = float(rng.uniform(0.65, 0.92))
+            b = sp.csr_matrix(rho ** np.abs(np.arange(20)[:, None] - np.arange(20)[None, :]))
+            blks.extend([b, b.copy()])
+        R = sp.block_diag(blks, format="csr")
+        Rd = R.toarray()
+        p = 600
+        L = np.linalg.cholesky(Rd + 1e-10 * np.eye(p))
+        z = np.sqrt(1.5) * (L @ rng.standard_normal(p))
+        _spectral.clear_ld_cache()
+        sp_s = apsidal.prepare_spectral_ld(R, max_rank=599)
+        sp_d = apsidal.prepare_spectral_ld(Rd)
+        uz_s = sp_s.U.T @ z
+        qn_s = sp_s.tail_energy_from_z(z, uz_s)
+        rs = _finemap._estimate_noise_params(sp_s.lam, uz_s * uz_s, allow_tau=False, robust_sigma=True, is_isolated=sp_s.is_isolated, lam_min_raw=sp_s.lam_min_raw, n_null_implicit=sp_s.n_null_implicit, q_null_implicit=qn_s, lam_tail=sp_s.lam_tail)
+        uz_d = sp_d.U.T @ z
+        rd = _finemap._estimate_noise_params(sp_d.lam, uz_d * uz_d, allow_tau=False, robust_sigma=True, is_isolated=sp_d.is_isolated, lam_min_raw=sp_d.lam_min_raw)
+        s2_599.append(rs[0])
+        s2_dense.append(rd[0])
+    assert abs(float(np.mean(s2_599)) - float(np.mean(s2_dense))) < 0.15, (
+        f"tied-group robust scale drift: rank599={np.mean(s2_599):.3f} vs dense={np.mean(s2_dense):.3f}"
+    )

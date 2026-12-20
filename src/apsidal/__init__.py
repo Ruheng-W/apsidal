@@ -5,12 +5,16 @@ from ._coloc import coloc, coloc_batch, coloc_multi
 from ._finemap import finemap, finemap_batch
 from ._link import link_genes
 from ._multi import finemap_multi_ancestry
+from ._spectral import FactoredLD, SpectralLD, prepare_spectral_ld
 from ._types import ColocResult, FineMapResult
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "__version__",
+    "FactoredLD",
+    "SpectralLD",
+    "prepare_spectral_ld",
     "FineMapResult",
     "ColocResult",
     "finemap",
