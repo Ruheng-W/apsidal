@@ -27,8 +27,8 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.5.0"
-    assert data["base_version"] == "0.4.1"
+    assert data["version"] == "0.6.0"
+    assert data["base_version"] == "0.5.0"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
     for _sk in ("blind_v2", "blind_v3", "blind_v4", "blind_v5", "blind_v6", "blind_v7"):
@@ -36,7 +36,7 @@ def verify_numbers(path: Path) -> None:
     assert data["diagnostics"]["nan_count"] == 0
     assert data["diagnostics"]["inf_count"] == 0
     assert data["verification"]["v040_open_kept_cliffs_count"] == 10
-    assert data["diagnostics"]["version"] == "0.5.0"
+    assert data["diagnostics"]["version"] == "0.6.0"
     assert data["verification"]["v040_twin_reference_with_a_res"]["max_abs_pip_diff"] <= 1e-11
     assert sum(x["fp"] for x in data["verification"]["v040_structureless_gaussian_nulls"].values()) == 0
     assert data["verification"]["v040_synthetic_null_total_8splits_2400"]["v040"] == 21
@@ -48,12 +48,12 @@ def verify_numbers(path: Path) -> None:
     assert data["verification"]["v041_synthetic_null_total_8splits_2400"]["v041"] == 21
     assert data["verification"]["v041_s5c_8splits_400"]["v041_total"] == 0
     assert data["verification"]["v041_both_orders_100"]["fp"] == 0
-    assert data["verification"]["v050_open_kept_cliffs_count"] == 9
-    assert data["verification"]["v050_twin_reference_with_a_res"]["max_abs_pip_diff"] <= 1e-11
-    assert sum(x["fp"] for x in data["verification"]["v050_structureless_gaussian_nulls"].values()) == 0
-    assert data["verification"]["v050_synthetic_null_total_8splits_2400"]["v050"] == 21
-    assert data["verification"]["v050_s5c_8splits_400"]["v050_total"] == 0
-    assert data["verification"]["v050_both_orders_100"]["fp"] == 0
+    assert data["verification"]["v060_open_kept_cliffs_count"] == 7
+    assert data["verification"]["v060_twin_reference_with_a_res"]["max_abs_pip_diff"] <= 1e-11
+    assert sum(x["fp"] for x in data["verification"]["v060_structureless_gaussian_nulls"].values()) == 0
+    assert data["verification"]["v060_synthetic_null_total_8splits_2400"]["v050"] == 21
+    assert data["verification"]["v060_s5c_8splits_400"]["v060_total"] == 0
+    assert data["verification"]["v060_both_orders_100"]["fp"] == 0
     assert data["verification"]["v030_twin_reference_max_abs_pip_diff"] <= 1e-11
     assert data["verification"]["v030_both_orders_coloc_null_100"]["fp"] == 0
     assert data["verification"]["v030_synthetic_null_total_8splits_2400"]["v030"] == 28

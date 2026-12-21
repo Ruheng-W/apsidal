@@ -97,7 +97,7 @@ def reference_finemap_fixed_noise(
     lam_pos = np.maximum(vals, 0.0)
     lam_sum = float(np.sum(lam_pos))
     m_eff = float(np.clip((np.sum(np.sqrt(lam_pos))) ** 2 / max(lam_sum, 1e-12), 1.0, float(p)))
-    tol_l = max(1e-6 * max(1e-12, float(np.max(lam_pos))), 4.0 * max(0.0, -lam_min_raw))
+    tol_l = max(1e-6 * max(1e-12, float(np.max(lam_pos))), max(0.0, -lam_min_raw))
     lam = np.where((lam_pos > tol_l) | is_iso_mode, lam_pos, 0.0)
     d = np.maximum(
         sigma2 * ((1.0 - s) * lam + s)
@@ -146,11 +146,12 @@ def reference_finemap_fixed_noise(
         mus.append(mu)
         lbfs.append(lm)
         r = r - R_psd @ (al * mu)
-        for l in range(len(alphas)):
-            rl = r + R_psd @ (alphas[l] * mus[l])
-            al_n, mu_n, _, lm_n, _ = _ref_ser(a, PR.T @ rl, log_pi)
-            alphas[l], mus[l], lbfs[l] = al_n, mu_n, lm_n
-            r = rl - R_psd @ (al_n * mu_n)
+        if len(alphas) <= 6 or (len(alphas) % 2 == 0):
+            for l in range(len(alphas)):
+                rl = r + R_psd @ (alphas[l] * mus[l])
+                al_n, mu_n, _, lm_n, _ = _ref_ser(a, PR.T @ rl, log_pi)
+                alphas[l], mus[l], lbfs[l] = al_n, mu_n, lm_n
+                r = rl - R_psd @ (al_n * mu_n)
 
     for _ in range(80):
         md = 0.0
@@ -167,6 +168,14 @@ def reference_finemap_fixed_noise(
             lbfs = [lbfs[i] for i in keep]
             md = max(md, 1e-2)
         if md < 1e-4:
+            if len(alphas) < p:
+                al_e, mu_e, _, lm_e, vl_e = _ref_ser(a, PR.T @ r, log_pi)
+                if vl_e > 0.0 and lm_e > log_odds:
+                    alphas.append(al_e)
+                    mus.append(mu_e)
+                    lbfs.append(lm_e)
+                    r = r - R_psd @ (al_e * mu_e)
+                    continue
             break
 
     if not alphas:

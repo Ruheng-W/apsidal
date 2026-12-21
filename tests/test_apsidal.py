@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.5.0"
+    assert apsidal.__version__ == "0.6.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -210,6 +210,26 @@ def test_native_cpp_bit_identity_if_built():
     s1_g, n1_g = _native.spectral_grid_gauss(lam, qa, sv, gv, 1)
     s8_g, n8_g = _native.spectral_grid_gauss(lam, qa, sv, gv, 8)
     assert np.array_equal(s1_g, s8_g) and np.array_equal(n1_g, n8_g)
+
+    from apsidal._finemap import _SER_U13, _SER_U25
+    c_ser = rng.normal(0.0, 2.5, 200)
+    c_ser[20] = 12.0 * a[20]
+    ss1 = _native.ser_step(a, c_ser, lp, _SER_U25, _SER_U13, 1)
+    ss4 = _native.ser_step(a, c_ser, lp, _SER_U25, _SER_U13, 4)
+    assert ss1 is not None and ss4 is not None
+    assert all(np.array_equal(ss1[i], ss4[i]) for i in range(4))
+    assert ss1[4] == ss4[4] and ss1[5] == ss4[5]
+
+    import scipy.sparse as sp
+    R_sp = sp.diags([np.full(199, 0.5), np.ones(200), np.full(199, 0.5)], [-1, 0, 1], format="csr", dtype=np.float64)
+    T1 = np.ascontiguousarray(rng.standard_normal((200, 16)))
+    T0 = np.ascontiguousarray(rng.standard_normal((200, 16)))
+    o1 = np.empty_like(T1)
+    o4 = np.empty_like(T1)
+    assert _native.csr_cheb_step(R_sp.data, R_sp.indices.astype(np.int32), R_sp.indptr.astype(np.int32), T1, T0, 0.6, -1.1, -0.2, o1, 1)
+    assert _native.csr_cheb_step(R_sp.data, R_sp.indices.astype(np.int32), R_sp.indptr.astype(np.int32), T1, T0, 0.6, -1.1, -0.2, o4, 4)
+    assert np.array_equal(o1, o4)
+    assert _native.validate_dense_ld(np.eye(30, dtype=np.float64)) == 0
 
 
 def test_allele_flip_recovery_and_pure_null():
@@ -1773,6 +1793,7 @@ def test_v050_a2b_w6_c0_zero_when_matched():
     am = np.ones_like(lc, dtype=bool)
     lh, lht, c0 = _effective_mean_spectrum(spec, lc, am, False, 1.0, 0.0, 0.05, 0.0, 2.0, 0.5)
     assert c0 == 0.0 and lht == 0.0 and np.array_equal(lh, lc)
+
 def test_v050_coloc_background_variance_inflation_calibration():
     """Background-variance s2_bg discounts inflated coloc noise while preserving uninflated and strong signals."""
     p = 150
@@ -1803,3 +1824,305 @@ def test_v050_coloc_background_variance_inflation_calibration():
     z2_s = L @ rng_s.standard_normal(p) + 18.0 * R[:, 40]
     cs = apsidal.coloc(z1_s, z2_s, R, backend="numpy", n_threads=1)
     assert cs.pp_h4 > 0.99
+
+def test_v060_factored_and_dense_readonly_no_mutation():
+    """Zero-copy FactoredLD and dense validation paths never mutate caller-owned read-only arrays."""
+    rng = np.random.default_rng(60101)
+    n_ref, p = 48, 90
+    X = rng.standard_normal((n_ref, p))
+    X /= np.sqrt(np.mean(X * X, axis=0, keepdims=True))
+    X_zero = X.copy()
+    X_zero[:, 5] = 0.0
+
+    R = _ar1(p, 0.85)
+    L = np.linalg.cholesky(R + 1e-12 * np.eye(p))
+    z1 = L @ rng.standard_normal(p) + 8.0 * R[:, 20]
+    z2 = L @ rng.standard_normal(p) + 8.0 * R[:, 20]
+    z3 = L @ rng.standard_normal(p) + 7.5 * R[:, 60]
+
+    snaps = (X.copy(), X_zero.copy(), R.copy(), z1.copy(), z2.copy(), z3.copy())
+    for arr in (X, X_zero, R, z1, z2, z3):
+        arr.flags.writeable = False
+
+    fld = apsidal.FactoredLD(X)
+    fld_z = apsidal.FactoredLD(X_zero)
+
+    for be in ("numpy", "cpp") if apsidal._native.native_available() else ("numpy",):
+        _ = apsidal.finemap(z1, fld, backend=be, n_threads=1)
+        _ = apsidal.finemap(z1, fld_z, backend=be, n_threads=1)
+        _ = apsidal.finemap(z1, R, backend=be, n_threads=1)
+        _ = apsidal.coloc(z1, z2, R, backend=be, n_threads=1)
+        _ = apsidal.coloc(z1, z2, fld, backend=be, n_threads=1)
+        _ = apsidal.coloc_batch([{"z1": z1, "z2": z2, "R": R}], backend=be, n_threads=1)
+        _ = apsidal.coloc_multi([z1, z2, z3], R, backend=be, n_threads=1)
+        _ = apsidal.finemap_multi_ancestry([z1, z2], [R, R], backend=be, n_threads=1)
+
+    for arr, snap in zip((X, X_zero, R, z1, z2, z3), snaps):
+        assert np.array_equal(arr, snap)
+
+
+def test_v060_chefsi_sparse_accuracy_and_native_bit_identity():
+    """CheFSI sparse solver matches ARPACK/dense accuracy, C++ matches Python, and 1t == 4t is bit-identical."""
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import eigsh
+    from apsidal import _finemap, _native, _spectral
+
+    p = 240
+    R_dense = _ar1(p, 0.80)
+    # Banded sparse correlation matrix (bandwidth 12)
+    diags = [np.ones(p)]
+    offs = [0]
+    for d in range(1, 13):
+        val = 0.80 ** d
+        diags.extend([np.full(p - d, val), np.full(p - d, val)])
+        offs.extend([d, -d])
+    R_sp = sp.diags(diags, offs, shape=(p, p), format="csr")
+    R_band = R_sp.toarray()
+
+    spec_sp = _spectral.prepare_spectral_ld(R_sp, max_rank=40, n_threads=1)
+    w_arp, _ = eigsh(R_sp, k=20, which="LA", tol=1e-12)
+    w_arp = np.sort(w_arp)
+    w_sp = np.sort(spec_sp.lam)[-20:]
+    assert float(np.max(np.abs(w_sp - w_arp))) < 1e-8
+
+    rng = np.random.default_rng(60202)
+    L_b = np.linalg.cholesky(R_band + 1e-12 * np.eye(p))
+    z = L_b @ rng.standard_normal(p) + 8.5 * R_band[:, 60] - 7.5 * R_band[:, 180]
+    fm_d = apsidal.finemap(z, R_band, backend="numpy", n_threads=1)
+    fm_s = apsidal.finemap(z, R_sp, backend="numpy", n_threads=1)
+    assert float(np.max(np.abs(fm_d.pip - fm_s.pip))) < 0.02
+    assert len(fm_s.credible_sets) == 2
+
+    if _native.native_available():
+        fm_c1 = apsidal.finemap(z, R_sp, backend="cpp", n_threads=1)
+        fm_c4 = apsidal.finemap(z, R_sp, backend="cpp", n_threads=4)
+        assert np.array_equal(fm_c1.pip, fm_c4.pip)
+        assert float(np.max(np.abs(fm_c1.pip - fm_s.pip))) <= 1e-10
+
+        # Direct 1t == 4t bit-identity on all native kernels
+        a = rng.uniform(0.5, 2.0, p)
+        c = rng.standard_normal(p) * 3.0
+        lp = np.full(p, -math.log(p), dtype=np.float64)
+        s1 = _native.ser_step(a, c, lp, _finemap._SER_U25, _finemap._SER_U13, n_threads=1)
+        s4 = _native.ser_step(a, c, lp, _finemap._SER_U25, _finemap._SER_U13, n_threads=4)
+        assert s1 is not None and s4 is not None
+        for x, y in zip(s1, s4):
+            assert np.array_equal(x, y)
+
+        T1 = rng.standard_normal((p, 12))
+        T0 = rng.standard_normal((p, 12))
+        o1, o4 = np.empty_like(T1), np.empty_like(T1)
+        assert _native.csr_cheb_step(R_sp.data, R_sp.indices, R_sp.indptr, T1, T0, 1.2, -0.3, -0.8, o1, n_threads=1)
+        assert _native.csr_cheb_step(R_sp.data, R_sp.indices, R_sp.indptr, T1, T0, 1.2, -0.3, -0.8, o4, n_threads=4)
+        assert np.array_equal(o1, o4)
+
+        # Row #3 nested LR C++ vs Python parity across flat spectra eps = 1e-13..1e-2
+        for eps in (0.0, 1e-13, 1e-8, 1e-4, 1e-2):
+            lp_f = 1.0 + eps * np.linspace(-0.5, 0.5, 80)
+            qp_f = lp_f * (1.0 + 0.8 * (rng.standard_normal(80) ** 2))
+            w_f = np.ones(80, dtype=np.float64)
+            th_c = _spectral.fit_spectral_basis_is(lp_f, qp_f, w_f, allow_tau=True, robust=False, allow_res=True, use_native=True)
+            th_n = _spectral.fit_spectral_basis_is(lp_f, qp_f, w_f, allow_tau=True, robust=False, allow_res=True, use_native=False)
+            assert float(np.max(np.abs(th_c - th_n))) <= 1e-12
+
+
+def test_v060_coloc_oos_spikes_weakly_tagged_h4_and_c4b_rho():
+    """Coloc-OOS preserves 0/70 matched+OOS single-SNP spikes, rescues weakly-tagged OOS H4, and fixes C4b rho."""
+    from apsidal._coloc import _clean_for_coloc
+    from apsidal._spectral import prepare_spectral_ld
+
+    def _psd_chol(Rm):
+        Rm = 0.5 * (Rm + Rm.T)
+        np.fill_diagonal(Rm, 1.0)
+        w, v = np.linalg.eigh(Rm)
+        w = np.maximum(w, 1e-6)
+        out = (v * w) @ v.T
+        d = np.sqrt(np.diag(out))
+        out = out / np.outer(d, d)
+        out = 0.5 * (out + out.T)
+        np.fill_diagonal(out, 1.0)
+        return out
+
+    # (1) 0/70 matched + OOS (n=300) single-SNP spikes (35 matched + 35 OOS)
+    p = 150
+    R_t = _ar1(p, 0.90)
+    L_t = np.linalg.cholesky(R_t + 1e-12 * np.eye(p))
+    spike_fp = 0
+    for oos_n in (None, 300):
+        for s_idx, (sign2, bg) in enumerate([(1.0, "null"), (-1.0, "null"), (1.0, "h3")]):
+            for mi, spk in enumerate((5.0, 10.0, 20.0)):
+                for sd in range(3):
+                    rng = np.random.default_rng(60300 + (0 if oos_n is None else 10000) + s_idx * 1000 + mi * 100 + sd)
+                    if oos_n is None:
+                        Rr = R_t
+                    else:
+                        G = rng.standard_normal((oos_n, p)) @ L_t.T
+                        Rr = _psd_chol(np.corrcoef(G, rowvar=False))
+                    z1 = L_t @ rng.standard_normal(p)
+                    z2 = L_t @ rng.standard_normal(p)
+                    if bg == "h3":
+                        z1 = z1 + 10.0 * R_t[:, 25]
+                        z2 = z2 + 10.0 * R_t[:, 125]
+                    z1[75] += spk
+                    z2[75] += sign2 * spk
+                    if apsidal.coloc(z1, z2, Rr, n_threads=1).pp_h4 > 0.5:
+                        spike_fp += 1
+        # 8 trait-1-on-trait-2-causal spikes (27 + 8 = 35 per LD regime -> 70 total)
+        R80 = _ar1(80, 0.80)
+        L80 = np.linalg.cholesky(R80 + 1e-12 * np.eye(80))
+        for sd in range(8):
+            rng = np.random.default_rng(60800 + (0 if oos_n is None else 500) + sd)
+            if oos_n is None:
+                Rr80 = R80
+            else:
+                G80 = rng.standard_normal((oos_n, 80)) @ L80.T
+                Rr80 = _psd_chol(np.corrcoef(G80, rowvar=False))
+            z1 = L80 @ rng.standard_normal(80) + 10.0 * R80[:, 20]
+            z2 = L80 @ rng.standard_normal(80) + 10.0 * R80[:, 60]
+            z1[60] += 15.0
+            if apsidal.coloc(z1, z2, Rr80, n_threads=1).pp_h4 > 0.5:
+                spike_fp += 1
+    assert spike_fp == 0
+
+    # (2) S7d-analogue weakly-tagged OOS H4 (fails on v0.5.0 where _clean_for_coloc erases z[50] to ~0.7)
+    p_w = 200
+    R_blk = np.eye(p_w)
+    for b in range(0, p_w, 20):
+        R_blk[b : b + 20, b : b + 20] = 0.96 ** np.abs(np.arange(20)[:, None] - np.arange(20)[None, :])
+    L_blk = np.linalg.cholesky(R_blk + 1e-12 * np.eye(p_w))
+    R_rw = R_blk.copy()
+    R_rw[50, :] *= 0.25
+    R_rw[:, 50] *= 0.25
+    R_rw[50, 50] = 1.0
+    ew, vw = np.linalg.eigh(R_rw)
+    R_rw = (vw * np.maximum(ew, 1e-5)) @ vw.T
+    dw = np.sqrt(np.diag(R_rw))
+    R_rw = R_rw / np.outer(dw, dw)
+    np.fill_diagonal(R_rw, 1.0)
+    L_rw = np.linalg.cholesky(R_rw + 1e-12 * np.eye(p_w))
+    rng_w = np.random.default_rng(1234)
+    G_w = rng_w.standard_normal((160, p_w)) @ L_rw.T
+    Rr_w = np.corrcoef(G_w, rowvar=False)
+    Rr_w = 0.5 * (Rr_w + Rr_w.T)
+    np.fill_diagonal(Rr_w, 1.0)
+    z1_w = L_blk @ rng_w.standard_normal(p_w) + 26.0 * R_blk[:, 50]
+    z2_w = L_blk @ rng_w.standard_normal(p_w) + 26.0 * R_blk[:, 50]
+    zc1_w = _clean_for_coloc(z1_w, prepare_spectral_ld(Rr_w), False, 1)
+    # Fails on v0.5.0 where _clean_for_coloc erases z[50] from ~26 down to ~0.7 and drops snp_pp_h4[50] to ~0.
+    assert abs(float(zc1_w[50]) - float(z1_w[50])) < 1.0
+    cr_w = apsidal.coloc(z1_w, z2_w, Rr_w, n_threads=1)
+    assert cr_w.pp_h4 > 0.99 and float(cr_w.snp_pp_h4[50]) > 0.90
+
+    # (3) C4b rank-deficient OOS empty-fit 2-signal |rho| < 0.05 (fails on v0.5.0 where |rho| = 0.4236)
+    p2 = 200
+    R9 = _ar1(p2, 0.90)
+    L9 = np.linalg.cholesky(R9)
+    R4 = _ar1(p2, 0.40)
+    L4 = np.linalg.cholesky(R4)
+    rng7 = np.random.default_rng(7)
+    for idx_i in range(52):
+        z1_i = 22.0 * R9[:, 100] + L9 @ rng7.normal(size=p2)
+        z2_i = 18.0 * R9[:, 100] + L9 @ rng7.normal(size=p2)
+        Rr_i = _psd_chol(np.corrcoef(rng7.normal(size=(80, p2)) @ L4.T, rowvar=False))
+        if idx_i == 51:
+            z1b = z1_i + 13.2 * R9[:, 40]
+            z2b = z2_i + 10.8 * R9[:, 40]
+            f1b = apsidal.finemap(z1b, Rr_i, n_threads=1)
+            f2b = apsidal.finemap(z2b, Rr_i, n_threads=1)
+            crb = apsidal.coloc(z1b, z2b, Rr_i, fit1=f1b, fit2=f2b, n_threads=1)
+            assert abs(float(crb.rho_overlap)) < 0.05
+
+
+def test_v060_row3_nested_lr_smooth_flat_spectrum():
+    """Row #3 smooth nested LR recovers flat-spectrum multi-signal loci across eps = 1e-13..1e-2 with 0 FP."""
+    rng = np.random.default_rng(7701)
+    p = 100
+    E = rng.standard_normal((p, p))
+    E = 0.5 * (E + E.T)
+    np.fill_diagonal(E, 0.0)
+    E /= np.max(np.abs(E))
+    z_base = np.random.default_rng(7702).standard_normal(p)
+    z_base[:12] = np.linspace(7.5, 9.5, 12)
+    for eps in (0.0, 1e-13, 1e-11, 1e-8, 1e-4, 1e-2):
+        Rf = np.eye(p) + eps * E
+        ev, eu = np.linalg.eigh(Rf)
+        Rf = (eu * np.maximum(ev, 1e-12)) @ eu.T
+        ds = np.sqrt(np.diag(Rf))
+        Rf = Rf / np.outer(ds, ds)
+        np.fill_diagonal(Rf, 1.0)
+        z = z_base
+        fm = apsidal.finemap(z, Rf, n_threads=1)
+        tp = sum(1 for cs in fm.credible_sets if any(j < 12 for j in cs["indices"]))
+        fp = sum(1 for cs in fm.credible_sets if all(j >= 12 for j in cs["indices"]))
+        # Fails on v0.5.0 where tp collapses to 0..2/12 across eps = 1e-13..1e-2.
+        assert tp >= 11 and fp == 0, f"eps={eps}: tp={tp}, fp={fp}"
+
+
+def test_v060_row8_weyl1_indefinite_ld_zero_null_fp():
+    """Row #8 exact Weyl 1.0x indefinite-LD floor eliminates null FPs at lam_min = -0.50 (fails 12/12 on v0.5.0)."""
+    p = 240
+    R_t = np.eye(p)
+    for b in range(0, 200, 50):
+        R_t[b : b + 50, b : b + 50] = 0.99
+        np.fill_diagonal(R_t[b : b + 50, b : b + 50], 1.0)
+    for b in range(200, 240, 2):
+        R_t[b, b + 1] = R_t[b + 1, b] = 0.90
+    L_t = np.linalg.cholesky(R_t + 1e-12 * np.eye(p))
+
+    A = np.random.default_rng(3011).standard_normal((50, 50))
+    E0 = 0.5 * (A + A.T)
+    np.fill_diagonal(E0, 0.0)
+    lo, hi = 0.0, 2.0
+    for _ in range(25):
+        mid = 0.5 * (lo + hi)
+        Rm_c = R_t.copy()
+        Rm_c[:50, :50] = np.clip(R_t[:50, :50] + mid * E0, -1.0, 1.0)
+        np.fill_diagonal(Rm_c, 1.0)
+        if float(np.linalg.eigvalsh(Rm_c)[0]) > -0.50:
+            lo = mid
+        else:
+            hi = mid
+    Rm = R_t.copy()
+    Rm[:50, :50] = np.clip(R_t[:50, :50] + hi * E0, -1.0, 1.0)
+    np.fill_diagonal(Rm, 1.0)
+    assert float(np.linalg.eigvalsh(Rm)[0]) <= -0.49
+
+    null_fps = 0
+    for sd in range(12):
+        zn = L_t @ np.random.default_rng(7100 + sd).standard_normal(p)
+        fm = apsidal.finemap(zn, Rm, n_threads=1)
+        if fm.credible_sets:
+            null_fps += 1
+    assert null_fps == 0
+
+
+def test_v060_row2_coloc_batch_smooth_conjugate_valt_shrinkage():
+    """Row #2 coloc_batch uses smooth log-space conjugate v_alt shrinkage without [16, 1e4] clipping."""
+    R = _ar1(60, 0.80)
+    L = np.linalg.cholesky(R + 1e-12 * np.eye(60))
+    pairs_hi = []
+    for sd in range(4):
+        rng = np.random.default_rng(9100 + sd)
+        pairs_hi.append({
+            "z1": L @ rng.standard_normal(60) + 200.0 * R[:, 30],
+            "z2": L @ rng.standard_normal(60) + 200.0 * R[:, 30],
+            "R": R,
+        })
+    cb_hi = apsidal.coloc_batch(pairs_hi, n_threads=1)
+    # Fails on v0.5.0 which hard-clips v_alt at 10000.0.
+    assert cb_hi["diagnostics"]["v_alt1"] > 10500.0
+    assert cb_hi["diagnostics"]["v_alt2"] > 10500.0
+    assert all(res.pp_h4 > 0.99 for res in cb_hi["results"])
+
+    # Exact conjugate formula check on low-effect batch (no hard floor at 16.0)
+    pairs_lo = []
+    for sd in range(8):
+        rng = np.random.default_rng(9500 + sd)
+        pairs_lo.append({
+            "z1": L @ rng.standard_normal(60) + 5.0 * R[:, 30],
+            "z2": L @ rng.standard_normal(60) + 5.0 * R[:, 30],
+            "R": R,
+        })
+    cb_lo = apsidal.coloc_batch(pairs_lo, n_threads=1)
+    assert cb_lo["diagnostics"]["v_alt1"] != 16.0
+    assert math.isfinite(cb_lo["diagnostics"]["v_alt1"]) and cb_lo["diagnostics"]["v_alt1"] > 0.0

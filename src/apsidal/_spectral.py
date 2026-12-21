@@ -5,14 +5,17 @@ import hashlib
 from functools import lru_cache
 import math
 import os
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.linalg import eigh
+from scipy.linalg import blas, cholesky, eigh, solve_triangular
 from scipy.sparse.linalg import LinearOperator
+
+from . import _native
 
 _EIGH_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB byte budget
 _EIGH_CACHE_BYTES = 0
@@ -386,6 +389,17 @@ def validate_z_R(z: np.ndarray, R: Any) -> tuple[np.ndarray, Any]:
     R_arr = np.asarray(R, dtype=np.float64)
     if R_arr.ndim != 2 or R_arr.shape != (p, p):
         raise ValueError(f"R must have shape ({p}, {p}), got {R_arr.shape}")
+    v_rc = _native.validate_dense_ld(R_arr) if R_arr.flags.c_contiguous else None
+    if v_rc is not None:
+        if v_rc == 1:
+            raise ValueError("R contains non-finite values")
+        if v_rc == 2:
+            raise ValueError("R must be symmetric (max |R - R^T| > 1e-3)")
+        if v_rc == 3:
+            raise ValueError("R must have unit diagonal (max |diag(R) - 1| > 1e-3)")
+        if v_rc == 4:
+            raise ValueError("R entries must lie in [-1, 1] (within 1e-3 tolerance)")
+        return z_arr.copy(), R_arr
     if not np.all(np.isfinite(R_arr)):
         raise ValueError("R contains non-finite values")
     if float(np.max(np.abs(R_arr - R_arr.T))) > 1e-3:
@@ -436,6 +450,8 @@ def _want_cuda(device: str | None, n_dim: int) -> bool:
     if device == "cpu":
         return False
     if device == "cuda" or (device in (None, "auto") and n_dim >= 1024):
+        if device != "cuda" and "torch" not in sys.modules and sys.platform == "linux" and not os.path.exists("/dev/nvidiactl"):
+            return False
         try:
             import torch
             return bool(torch.cuda.is_available())
@@ -474,15 +490,29 @@ def clear_ld_cache() -> None:
     _EIGH_CACHE_BYTES = 0
 
 
-def _canonicalize_signs(U: np.ndarray) -> np.ndarray:
+def _canonicalize_signs(U: np.ndarray, inplace: bool = False) -> np.ndarray:
     """Deterministic sign canonicalization: largest-magnitude entry of each column is positive."""
     k = U.shape[1]
     if k == 0:
         return U
-    max_idx = np.argmax(np.abs(U), axis=0)
-    signs = np.sign(U[max_idx, np.arange(k)])
-    signs[signs == 0.0] = 1.0
-    return U * signs[None, :]
+    if U.nbytes < 16_000_000:
+        max_idx = np.argmax(np.abs(U), axis=0)
+        signs = np.sign(U[max_idx, np.arange(k)])
+        signs[signs == 0.0] = 1.0
+        if inplace and U.flags.writeable:
+            U *= signs[None, :]
+            return U
+        return U * signs[None, :]
+    out = U if (inplace and U.flags.writeable) else U.copy()
+    blk = 64
+    for c0 in range(0, k, blk):
+        c1 = min(k, c0 + blk)
+        sub = out[:, c0:c1]
+        max_idx = np.argmax(np.abs(sub), axis=0)
+        signs = np.sign(sub[max_idx, np.arange(c1 - c0)])
+        signs[signs == 0.0] = 1.0
+        sub *= signs[None, :]
+    return out
 
 
 def _cache_put(key: tuple[Any, ...], spec: SpectralLD) -> None:
@@ -560,15 +590,20 @@ def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD
     cpl_idx = np.flatnonzero(~iso_mask)
     lam_cpl = np.zeros(0, dtype=np.float64)
     U_cpl_sub = np.zeros((cpl_idx.size, 0), dtype=np.float64)
+    u2_cpl_cached: np.ndarray | None = None
+    r2_cpl_cached: np.ndarray | None = None
     if cpl_idx.size > 0:
         X_cpl = R.X if not np.any(iso_mask) else R.X[:, cpl_idx]
         lam_cpl, U_cpl_sub = _gram_eigh(X_cpl)
         # Check for any non-zero columns that are orthogonal to all other coupled columns
         if lam_cpl.size > 0:
-            r2_cpl = (U_cpl_sub * U_cpl_sub) @ (lam_cpl * lam_cpl)
+            u2_cpl_cached = U_cpl_sub * U_cpl_sub
+            r2_cpl_cached = u2_cpl_cached @ (lam_cpl * lam_cpl)
             col_v = np.sum(X_cpl * X_cpl, axis=0) / float(n_ref)
-            extra_iso = (r2_cpl - col_v * col_v) <= 1e-12
+            extra_iso = (r2_cpl_cached - col_v * col_v) <= 1e-12
             if np.any(extra_iso):
+                u2_cpl_cached = None
+                r2_cpl_cached = None
                 iso_mask[cpl_idx[extra_iso]] = True
                 cpl_idx = np.flatnonzero(~iso_mask)
                 if cpl_idx.size > 0:
@@ -577,30 +612,39 @@ def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD
                     lam_cpl = np.zeros(0, dtype=np.float64)
                     U_cpl_sub = np.zeros((0, 0), dtype=np.float64)
 
-    U_cpl_sub = _canonicalize_signs(U_cpl_sub)
+    U_cpl_sub = _canonicalize_signs(U_cpl_sub, inplace=True)
     iso_idx = np.flatnonzero(iso_mask)
     n_iso = int(iso_idx.size)
     r_cpl = int(lam_cpl.size)
     k_tot = r_cpl + n_iso
 
-    vals = np.empty(k_tot, dtype=np.float64)
-    vecs = np.zeros((p, k_tot), dtype=np.float64)
-    is_isolated = np.zeros(k_tot, dtype=bool)
-    if r_cpl > 0:
-        vals[:r_cpl] = lam_cpl
-        if n_iso == 0:
-            vecs[:, :r_cpl] = U_cpl_sub
-        else:
+    if n_iso == 0:
+        vals = lam_cpl
+        vecs = np.ascontiguousarray(U_cpl_sub) if r_cpl > 0 else np.zeros((p, 0), dtype=np.float64)
+        is_isolated = np.zeros(k_tot, dtype=bool)
+        if vals.size > 1 and not bool(np.all(vals[:-1] <= vals[1:])):
+            ord_e = np.argsort(vals, kind="mergesort")
+            vals = vals[ord_e]
+            vecs = vecs[:, ord_e]
+            u2_cpl_cached = None
+            r2_cpl_cached = None
+        U2 = u2_cpl_cached if (u2_cpl_cached is not None and r_cpl > 0) else (vecs * vecs)
+    else:
+        vals = np.empty(k_tot, dtype=np.float64)
+        vecs = np.zeros((p, k_tot), dtype=np.float64)
+        is_isolated = np.zeros(k_tot, dtype=bool)
+        if r_cpl > 0:
+            vals[:r_cpl] = lam_cpl
             vecs[cpl_idx, :r_cpl] = U_cpl_sub
-    if n_iso > 0:
         vals[r_cpl:] = 1.0
         vecs[iso_idx, np.arange(r_cpl, k_tot)] = 1.0
         is_isolated[r_cpl:] = True
-
-    ord_e = np.argsort(vals, kind="mergesort")
-    vals = vals[ord_e]
-    vecs = vecs[:, ord_e]
-    is_isolated = is_isolated[ord_e]
+        ord_e = np.argsort(vals, kind="mergesort")
+        vals = vals[ord_e]
+        vecs = vecs[:, ord_e]
+        is_isolated = is_isolated[ord_e]
+        U2 = vecs * vecs
+        r2_cpl_cached = None
 
     n_null_imp = int(p - k_tot)
     lam_min_raw = 0.0 if n_null_imp > 0 else (float(vals[0]) if vals.size > 0 else 0.0)
@@ -614,9 +658,8 @@ def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD
         m_eff = float(p)
     m_eff = float(np.clip(m_eff, 1.0, float(p)))
 
-    U2 = vecs * vecs
     u2_row_sum = np.clip(np.sum(U2, axis=1), 0.0, 1.0)
-    r2_diag = U2 @ (lam * lam)
+    r2_diag = r2_cpl_cached if (r2_cpl_cached is not None and n_iso == 0 and np.all(vals >= 0.0)) else (U2 @ (lam * lam))
 
     spec = SpectralLD(
         R=None,
@@ -697,6 +740,68 @@ def _trim_exact_top(
     return ev_k, U_k
 
 
+def _lanczos_bounds(op: Any, n_dim: int, steps: int = 24) -> tuple[float, float]:
+    """Deterministic Lanczos extremal eigenvalue estimate (DCT-IV start, zero RNG)."""
+    mv = (
+        (lambda v: np.asarray(op.matvec(v), dtype=np.float64).ravel())
+        if isinstance(op, LinearOperator)
+        else (lambda v: np.asarray(op @ v, dtype=np.float64).ravel())
+    )
+    m = min(n_dim, steps)
+    v = np.cos((np.pi / float(n_dim)) * (np.arange(n_dim, dtype=np.float64) + 0.5) * 0.5)
+    vn = float(np.linalg.norm(v))
+    v = v / max(vn, 1e-30)
+    alphas = np.empty(m, dtype=np.float64)
+    betas = np.empty(max(0, m - 1), dtype=np.float64)
+    v_prev = np.zeros(n_dim, dtype=np.float64)
+    beta = 0.0
+    k_eff = 0
+    for j in range(m):
+        w = mv(v) - (beta * v_prev if j > 0 else 0.0)
+        a = float(np.dot(v, w))
+        alphas[j] = a
+        w = w - a * v
+        k_eff = j + 1
+        if j < m - 1:
+            b = float(np.linalg.norm(w))
+            if b <= 1e-12:
+                break
+            betas[j] = b
+            v_prev = v
+            v = w / b
+            beta = b
+    T = np.diag(alphas[:k_eff])
+    if k_eff > 1:
+        bs = betas[: k_eff - 1]
+        T += np.diag(bs, 1) + np.diag(bs, -1)
+    ev_t = np.linalg.eigvalsh(T)
+    return float(ev_t[0]), float(ev_t[-1])
+
+
+def _orthonormalize_block(M: np.ndarray, tol_drop: float = 1e-8) -> np.ndarray:
+    """Fast Cholesky-QR with exact Gram-eigh + QR rank-filtering fallback."""
+    n_rows, nc = M.shape
+    if nc == 0:
+        return np.zeros((n_rows, 0), dtype=np.float64)
+    Mc = np.ascontiguousarray(M, dtype=np.float64)
+    G = blas.dsyrk(1.0, Mc.T, lower=0, trans=0)
+    diag_g = np.diag(G)
+    gmax_d = float(np.max(diag_g)) if diag_g.size > 0 else 0.0
+    if gmax_d <= 1e-14:
+        return np.zeros((n_rows, 0), dtype=np.float64)
+    if float(np.min(diag_g)) > 1e-10 * gmax_d:
+        try:
+            U_ch = cholesky(G, lower=False, check_finite=False)
+            d_u = np.diag(U_ch)
+            if float(np.min(d_u)) > 1e-5 * float(np.max(d_u)):
+                return np.ascontiguousarray(
+                    solve_triangular(U_ch, Mc.T, lower=False, trans="T", check_finite=False).T
+                )
+        except np.linalg.LinAlgError:
+            pass
+    return _orth_against_blocks(Mc, [], tol_drop=tol_drop)
+
+
 def _subspace_eigh(
     op: Any,
     n_dim: int,
@@ -707,16 +812,44 @@ def _subspace_eigh(
     Q_warm: np.ndarray | None = None,
     Y_warm: np.ndarray | None = None,
     return_basis: bool = False,
+    n_threads: int = 1,
 ) -> tuple[Any, ...]:
-    """Deterministic thick-restart depth-3 Block-Krylov eigensolver (DCT-IV start, zero RNG).
+    """Deterministic Chebyshev-Filtered Subspace Iteration (DCT-IV start, zero RNG).
 
-    Handles repeated eigenvalues cleanly via full block Krylov expansion with rank-filtered
-    orthonormalization and trims any exact eigenvalue tie group straddling the rank-``k``
-    truncation boundary so the returned span is a unique invariant subspace (order-,
-    allele-flip-, and thread-invariant).
+    Handles repeated eigenvalues cleanly via exact residual-Rayleigh spectral cutoff and
+    rank-filtered orthonormalization, and trims any exact eigenvalue tie group straddling
+    the rank-``k`` truncation boundary so the returned span is a unique invariant subspace
+    (order-, allele-flip-, and thread-invariant).
     """
     l_dim = min(n_dim, k + oversample)
-    mm = (lambda M: np.asarray(op.matmat(M), dtype=np.float64)) if isinstance(op, LinearOperator) else (lambda M: np.asarray(op @ M, dtype=np.float64))
+    is_csr = bool(sp.isspmatrix_csr(op))
+    use_cpp_csr = bool(is_csr and _native.native_available())
+    if use_cpp_csr:
+        csr_data = np.ascontiguousarray(op.data, dtype=np.float64)
+        csr_idx = np.ascontiguousarray(op.indices, dtype=np.int32)
+        csr_ptr = np.ascontiguousarray(op.indptr, dtype=np.int32)
+    else:
+        csr_data = csr_idx = csr_ptr = None
+
+    def mm(M: np.ndarray) -> np.ndarray:
+        if use_cpp_csr and M.shape[1] > 0:
+            Mc = np.ascontiguousarray(M, dtype=np.float64)
+            out = np.empty_like(Mc)
+            if _native.csr_cheb_step(csr_data, csr_idx, csr_ptr, Mc, None, 1.0, 0.0, 0.0, out, n_threads):
+                return out
+        return (
+            np.asarray(op.matmat(M), dtype=np.float64)
+            if isinstance(op, LinearOperator)
+            else np.asarray(op @ M, dtype=np.float64)
+        )
+
+    def mv(v: np.ndarray) -> np.ndarray:
+        return (
+            np.asarray(op.matvec(v), dtype=np.float64).ravel()
+            if isinstance(op, LinearOperator)
+            else np.asarray(op @ v, dtype=np.float64).ravel()
+        )
+
     if Q_warm is not None and Q_warm.shape[1] > 0 and l_dim < n_dim:
         m_w = min(Q_warm.shape[1], l_dim)
         Q_w = Q_warm[:, -m_w:]
@@ -728,17 +861,18 @@ def _subspace_eigh(
             Q_add = _orth_against_blocks(Q_add, [Q_w])
             if Q_add.shape[1] > need:
                 Q_add = Q_add[:, :need]
-            Q0 = np.hstack((Q_w, Q_add))
+            Q0 = np.ascontiguousarray(np.hstack((Q_w, Q_add)))
             Y_add = mm(Q_add)
-            Y0 = np.hstack((Y_warm[:, -m_w:], Y_add)) if Y_warm is not None else mm(Q0)
+            Y0 = np.ascontiguousarray(np.hstack((Y_warm[:, -m_w:], Y_add))) if Y_warm is not None else mm(Q0)
         else:
-            Q0 = Q_w
-            Y0 = Y_warm[:, -m_w:] if Y_warm is not None else mm(Q0)
+            Q0 = np.ascontiguousarray(Q_w)
+            Y0 = np.ascontiguousarray(Y_warm[:, -m_w:]) if Y_warm is not None else mm(Q0)
     else:
         ii = (np.arange(n_dim, dtype=np.float64) + 0.5)[:, None]
         jj = (np.arange(l_dim, dtype=np.float64) + 0.5)[None, :]
         Q0 = np.cos((np.pi / float(n_dim)) * (ii * jj))
         Q0, _ = np.linalg.qr(Q0, mode="reduced")
+        Q0 = np.ascontiguousarray(Q0)
         Y0 = mm(Q0)
     k_take = min(k, Q0.shape[1])
     if k_take == 0:
@@ -749,14 +883,15 @@ def _subspace_eigh(
     B0 = Q0.T @ Y0
     B0 = 0.5 * (B0 + B0.T)
     ev, ec = eigh(B0, check_finite=False)
-    Q0 = Q0 @ ec
-    Y0 = Y0 @ ec
+    Q0 = np.ascontiguousarray(Q0 @ ec)
+    Y0 = np.ascontiguousarray(Y0 @ ec)
     if Q0.shape[1] == n_dim:
         ev_k = ev[-k_take:]
         U_k = Q0[:, -k_take:]
         RU_k = Y0[:, -k_take:]
         scale = max(1.0, float(np.max(np.abs(ev_k))))
-        res = float(np.max(np.linalg.norm(RU_k - U_k * ev_k[None, :], axis=0))) / scale
+        diff_k = RU_k - U_k * ev_k[None, :]
+        res = float(np.sqrt(np.max(np.einsum("ij,ij->j", diff_k, diff_k)))) / scale
         return (ev_k, U_k, res, Q0, Y0) if return_basis else (ev_k, U_k, res)
 
     def _trim_ties(ev_all: np.ndarray, Q_all: np.ndarray, Y_all: np.ndarray) -> tuple[Any, ...]:
@@ -774,53 +909,147 @@ def _subspace_eigh(
         if ev_k.size == 0:
             return (ev_k, U_k, 0.0, Q_all, Y_all) if return_basis else (ev_k, U_k, 0.0)
         scale_out = max(1.0, float(np.max(np.abs(ev_k))))
-        res_out = float(np.max(np.linalg.norm(RU_k - U_k * ev_k[None, :], axis=0))) / scale_out
+        diff_out = RU_k - U_k * ev_k[None, :]
+        res_out = float(np.sqrt(np.max(np.einsum("ij,ij->j", diff_out, diff_out)))) / scale_out
         return (ev_k, U_k, res_out, Q_all, Y_all) if return_basis else (ev_k, U_k, res_out)
+
+    # Zero-oversample edge case (e.g. k_req == n_dim - 1): expand via exact Block-Krylov
+    if l_dim <= k_take:
+        for it in range(1, max_iter + 1):
+            ev_k = ev[-k_take:]
+            U_k = Q0[:, -k_take:]
+            RU_k = Y0[:, -k_take:]
+            scale = max(1.0, float(np.max(np.abs(ev_k))))
+            diff_k = RU_k - U_k * ev_k[None, :]
+            res = float(np.sqrt(np.max(np.einsum("ij,ij->j", diff_k, diff_k)))) / scale
+            if res <= tol or it == max_iter:
+                return _trim_ties(ev, Q0, Y0)
+            R1 = Y0 - Q0 * ev[None, :]
+            Q1 = _orth_against_blocks(R1, [Q0])
+            if Q1.shape[1] == 0:
+                return _trim_ties(ev, Q0, Y0)
+            Y1 = mm(Q1)
+            W = np.hstack((Q0, Q1))
+            YW = np.hstack((Y0, Y1))
+            B = W.T @ YW
+            B = 0.5 * (B + B.T)
+            ev_w, ec_w = eigh(B, check_finite=False)
+            ev = ev_w[-l_dim:]
+            ec_l = ec_w[:, -l_dim:]
+            Q0 = np.ascontiguousarray(W @ ec_l)
+            Y0 = np.ascontiguousarray(YW @ ec_l)
+        return _trim_ties(ev, Q0, Y0)
+
+    a_low, lam_hi = _lanczos_bounds(op, n_dim, steps=24)
+    a_low = min(a_low - 0.02 * max(1e-6, lam_hi - a_low), float(ev[0]) - 1e-3)
+    # Derived conditioning cap: keep T_deg(x_max) <= eps^(-1/4) (~1e4) so wanted block never loses rank
+    cheb_log_cap = -0.25 * math.log(float(np.finfo(np.float64).eps))
+    deg_cap = 48
+
+    buf_b1: np.ndarray | None = None
+    buf_b2: np.ndarray | None = None
+    buf_y: np.ndarray | None = None
 
     for it in range(1, max_iter + 1):
         ev_k = ev[-k_take:]
         U_k = Q0[:, -k_take:]
         RU_k = Y0[:, -k_take:]
         scale = max(1.0, float(np.max(np.abs(ev_k))))
-        res = float(np.max(np.linalg.norm(RU_k - U_k * ev_k[None, :], axis=0))) / scale
+        diff_k = RU_k - U_k * ev_k[None, :]
+        res_cols = np.sqrt(np.einsum("ij,ij->j", diff_k, diff_k)) / scale
+        res = float(np.max(res_cols))
         if res <= tol or it == max_iter:
             return _trim_ties(ev, Q0, Y0)
 
-        R1 = Y0 - Q0 * ev[None, :]
-        Q1 = _orth_against_blocks(R1, [Q0])
-        if Q1.shape[1] == 0:
-            return _trim_ties(ev, Q0, Y0)
-        Y1 = mm(Q1)
+        lam_hi = max(lam_hi, float(ev[-1]))
+        b_cut = float(ev[0])
+        # Degenerate top plateau (multiplicity >= l_dim): infer unwanted upper edge from worst residual
+        if (float(ev[-k_take]) - b_cut) <= 1e-4 * max(1e-6, lam_hi - a_low):
+            j_w = int(np.argmax(res_cols))
+            rw = diff_k[:, j_w]
+            rn = float(np.linalg.norm(rw))
+            if rn > 1e-14:
+                rw_u = rw / rn
+                rq = float(np.dot(rw_u, mv(rw_u)))
+                if rq < float(ev[-k_take]) - 1e-6 * scale:
+                    b_cut = 0.5 * (rq + float(ev[-k_take]))
+                    if rq < a_low:
+                        a_low = rq - 0.05 * max(1e-6, lam_hi - rq)
 
-        if Q0.shape[1] + Q1.shape[1] < n_dim:
-            Q2 = _orth_against_blocks(Y1, [Q0, Q1])
+        e_h = 0.5 * (b_cut - a_low)
+        c_h = 0.5 * (b_cut + a_low)
+        m_cur = Q0.shape[1]
+        if e_h > 1e-12 and lam_hi > b_cut + 1e-12:
+            x_max = (lam_hi - c_h) / e_h
+            ach = math.acosh(max(1.0, x_max))
+            deg = max(2, min(deg_cap, int(math.floor(cheb_log_cap / max(ach, 1e-12)))))
+            sigma = e_h / max(lam_hi - c_h, e_h * 1.0001)
+            sigma1 = sigma
+            if buf_b1 is None or buf_b1.shape != (n_dim, m_cur):
+                buf_b1 = np.empty((n_dim, m_cur), dtype=np.float64)
+                buf_b2 = np.empty((n_dim, m_cur), dtype=np.float64)
+                buf_y = np.empty((n_dim, m_cur), dtype=np.float64)
+            assert buf_b2 is not None and buf_y is not None
+            np.multiply(Q0, c_h, out=buf_b1)
+            np.subtract(Y0, buf_b1, out=buf_b1)
+            buf_b1 *= (sigma1 / e_h)
+            t_prev, t_cur, t_next = Q0, buf_b1, buf_b2
+            for _ in range(2, deg + 1):
+                sigma_new = 1.0 / (2.0 / sigma1 - sigma)
+                a_s = 2.0 * sigma_new / e_h
+                b_s = -a_s * c_h
+                g_s = -(sigma * sigma_new)
+                if use_cpp_csr and _native.csr_cheb_step(
+                    csr_data, csr_idx, csr_ptr, t_cur, t_prev, a_s, b_s, g_s, t_next, n_threads
+                ):
+                    pass
+                else:
+                    rv = mm(t_cur)
+                    rv *= a_s
+                    rv += b_s * t_cur
+                    rv += g_s * t_prev
+                    np.copyto(t_next, rv)
+                t_prev, t_cur, t_next = t_cur, t_next, (buf_y if t_prev is Q0 else t_prev)
+                sigma = sigma_new
+            Q_new = _orthonormalize_block(t_cur)
+            if Q_new.shape[1] == m_cur:
+                Q0 = Q_new
+            else:
+                Q_ext = _orth_against_blocks(Q_new, [Q0])
+                if Q_ext.shape[1] > 0:
+                    Q0 = np.ascontiguousarray(np.hstack((Q0, Q_ext)))
+                else:
+                    R1 = Y0 - Q0 * ev[None, :]
+                    Q1 = _orth_against_blocks(R1, [Q0])
+                    if Q1.shape[1] == 0:
+                        return _trim_ties(ev, Q0, Y0)
+                    Q0 = np.ascontiguousarray(np.hstack((Q0, Q1)))
         else:
-            Q2 = np.zeros((n_dim, 0), dtype=np.float64)
+            R1 = Y0 - Q0 * ev[None, :]
+            Q1 = _orth_against_blocks(R1, [Q0])
+            if Q1.shape[1] == 0:
+                return _trim_ties(ev, Q0, Y0)
+            Q0 = np.ascontiguousarray(np.hstack((Q0, Q1)))
 
-        if Q2.shape[1] > 0:
-            Y2 = mm(Q2)
-            W = np.hstack((Q0, Q1, Q2))
-            YW = np.hstack((Y0, Y1, Y2))
+        if use_cpp_csr and buf_y is not None and buf_y.shape == Q0.shape and _native.csr_cheb_step(
+            csr_data, csr_idx, csr_ptr, Q0, None, 1.0, 0.0, 0.0, buf_y, n_threads
+        ):
+            Y0 = buf_y
         else:
-            W = np.hstack((Q0, Q1))
-            YW = np.hstack((Y0, Y1))
-
-        B = W.T @ YW
+            Y0 = mm(Q0)
+        B = Q0.T @ Y0
         B = 0.5 * (B + B.T)
         ev_w, ec_w = eigh(B, check_finite=False)
-        ev = ev_w[-l_dim:]
-        ec_l = ec_w[:, -l_dim:]
-        Q0 = W @ ec_l
-        if it % 20 == 0:
-            Q0, _ = np.linalg.qr(Q0, mode="reduced")
-            Y0 = mm(Q0)
-            B_ref = Q0.T @ Y0
-            B_ref = 0.5 * (B_ref + B_ref.T)
-            ev, ec_r = eigh(B_ref, check_finite=False)
-            Q0 = Q0 @ ec_r
-            Y0 = Y0 @ ec_r
+        if float(ev_w[0]) < a_low:
+            a_low = float(ev_w[0]) - 0.02 * max(1e-6, float(ev_w[-1] - ev_w[0]))
+        if ev_w.size > l_dim:
+            ev = ev_w[-l_dim:]
+            ec = ec_w[:, -l_dim:]
         else:
-            Y0 = YW @ ec_l
+            ev = ev_w
+            ec = ec_w
+        Q0 = np.ascontiguousarray(Q0 @ ec)
+        Y0 = np.ascontiguousarray(Y0 @ ec)
 
     return _trim_ties(ev, Q0, Y0)
 
@@ -828,6 +1057,7 @@ def _subspace_eigh(
 def _prepare_operator_ld(
     R: Any,
     max_rank: int | None = None,
+    n_threads: int = 1,
 ) -> SpectralLD:
     """Truncated leading rank-k spectral approximation for scipy.sparse or LinearOperator LD matrices."""
     is_sp = _is_sparse_ld(R)
@@ -921,9 +1151,9 @@ def _prepare_operator_ld(
                     lam_cpl, U_cpl_sub = _trim_exact_top(vs, us, k_req, n_cpl)
                     ritz_res = 0.0
                 else:
-                    lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req, oversample=0)
+                    lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req, oversample=0, n_threads=n_threads)
             else:
-                lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req)
+                lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req, n_threads=n_threads)
         else:
             # Adaptive data-driven rank selection capped by measured available RAM
             # Block-Krylov holds ~8 n_cpl-vectors per column (W[3]+YW[3]+Q0+Y0 = 64*n_cpl bytes).
@@ -976,12 +1206,12 @@ def _prepare_operator_ld(
                         rank_stop_reason = "full_rank"
                         break
                     if k_cur >= n_cpl - 1:
-                        lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_cur, oversample=0)
+                        lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_cur, oversample=0, n_threads=n_threads)
                         rank_mem_capped = False
                         rank_stop_reason = "full_rank"
                         break
                     lam_cpl, U_cpl_sub, ritz_res, Q_w, Y_w = _subspace_eigh(
-                        op_sub, n_cpl, k_cur, tol=krylov_tol, Q_warm=Q_w, Y_warm=Y_w, return_basis=True,
+                        op_sub, n_cpl, k_cur, tol=krylov_tol, Q_warm=Q_w, Y_warm=Y_w, return_basis=True, n_threads=n_threads,
                     )
                     stop_now, mem_cap, stop_why = _eval_stop(lam_cpl, k_cur, ritz_res)
                     if stop_now:
@@ -1072,6 +1302,7 @@ def prepare_spectral_ld(
     R: Any,
     device: str | None = None,
     max_rank: int | None = None,
+    n_threads: int | None = None,
 ) -> SpectralLD:
     """Return cached exact (dense/FactoredLD) or truncated rank-k (sparse/LinearOperator) eigendecomposition.
 
@@ -1087,7 +1318,7 @@ def prepare_spectral_ld(
     if isinstance(R, FactoredLD):
         return _prepare_factored_ld(R, device=device)
     if _is_sparse_ld(R) or isinstance(R, LinearOperator):
-        return _prepare_operator_ld(R, max_rank=max_rank)
+        return _prepare_operator_ld(R, max_rank=max_rank, n_threads=max(1, int(n_threads or 1)))
 
     r_shape = getattr(R, "shape", None)
     if r_shape is not None and len(r_shape) >= 1 and int(r_shape[0]) >= _DENSE_MAX_P:
@@ -1141,32 +1372,48 @@ def prepare_spectral_ld(
         cpl_idx = np.flatnonzero(~iso_mask)
         n_iso = int(iso_idx.size)
         n_cpl = int(cpl_idx.size)
-        vals = np.empty(p, dtype=np.float64)
-        vecs = np.zeros((p, p), dtype=np.float64)
-        is_isolated = np.zeros(p, dtype=bool)
-        if n_cpl > 0:
-            R_sub = np.ascontiguousarray(R_sym[np.ix_(cpl_idx, cpl_idx)], dtype=np.float64)
+        if n_iso == 0:
             use_cuda = _want_cuda(device, n_cpl)
             if use_cuda:
                 _check_cuda_vram(p, n_cpl, device)
                 import torch
-                tR = torch.from_numpy(R_sub).to(device="cuda", dtype=torch.float64)
+                tR = torch.from_numpy(R_sym).to(device="cuda", dtype=torch.float64)
                 tv, tu = torch.linalg.eigh(tR)
-                vs, us = tv.cpu().numpy(), tu.cpu().numpy()
+                vals, vecs = tv.cpu().numpy(), tu.cpu().numpy()
             else:
-                vs, us = eigh(R_sub, check_finite=False)
-            us = _canonicalize_signs(us)
-            vals[:n_cpl] = vs
-            vecs[np.ix_(cpl_idx, np.arange(n_cpl))] = us
-        if n_iso > 0:
+                vals, vecs = eigh(R_sym, check_finite=False)
+            vecs = _canonicalize_signs(vecs, inplace=True)
+            is_isolated = np.zeros(p, dtype=bool)
+            if vals.size > 1 and not bool(np.all(vals[:-1] <= vals[1:])):
+                ord_e = np.argsort(vals, kind="mergesort")
+                vals = vals[ord_e]
+                vecs = vecs[:, ord_e]
+        else:
+            vals = np.empty(p, dtype=np.float64)
+            vecs = np.zeros((p, p), dtype=np.float64)
+            is_isolated = np.zeros(p, dtype=bool)
+            if n_cpl > 0:
+                R_sub = np.ascontiguousarray(R_sym[np.ix_(cpl_idx, cpl_idx)], dtype=np.float64)
+                use_cuda = _want_cuda(device, n_cpl)
+                if use_cuda:
+                    _check_cuda_vram(p, n_cpl, device)
+                    import torch
+                    tR = torch.from_numpy(R_sub).to(device="cuda", dtype=torch.float64)
+                    tv, tu = torch.linalg.eigh(tR)
+                    vs, us = tv.cpu().numpy(), tu.cpu().numpy()
+                else:
+                    vs, us = eigh(R_sub, check_finite=False)
+                us = _canonicalize_signs(us, inplace=True)
+                vals[:n_cpl] = vs
+                vecs[np.ix_(cpl_idx, np.arange(n_cpl))] = us
             vals[n_cpl:] = 1.0
             vecs[iso_idx, np.arange(n_cpl, p)] = 1.0
             is_isolated[n_cpl:] = True
-        # Keep ascending eigenvalue order (stable so isolated variants keep canonical index order)
-        ord_e = np.argsort(vals, kind="mergesort")
-        vals = vals[ord_e]
-        vecs = vecs[:, ord_e]
-        is_isolated = is_isolated[ord_e]
+            # Keep ascending eigenvalue order (stable so isolated variants keep canonical index order)
+            ord_e = np.argsort(vals, kind="mergesort")
+            vals = vals[ord_e]
+            vecs = vecs[:, ord_e]
+            is_isolated = is_isolated[ord_e]
         lam_min_raw = float(vals[0])
         lam = np.maximum(vals, 0.0)
         tol_pos = 1e-10 * max(1.0, float(lam[-1]))
@@ -1332,7 +1579,7 @@ def pool_nullspace_summary(
     if k == 0 and n_null_implicit == 0:
         return lam_arr.copy(), q_out, False, 0.0, 0
     lam_max = max(1e-12, float(np.max(lam_arr)) if k > 0 else 1.0)
-    tol_null = max(1e-5 * lam_max, 4.0 * max(0.0, -float(lam_min_raw)))
+    tol_null = max(1e-5 * lam_max, max(0.0, -float(lam_min_raw)))
     lam_out = np.where(lam_arr <= tol_null, 0.0, lam_arr)
     if is_isolated is not None:
         lam_out = np.where(np.asarray(is_isolated, dtype=bool), lam_arr, lam_out)
@@ -1517,6 +1764,7 @@ def fit_spectral_basis_is(
     robust: bool = False,
     p_tot: float | None = None,
     allow_res: bool = True,
+    use_native: bool = True,
 ) -> np.ndarray:
     """Exact Itakura-Saito MLE (or Gaussian-consistent Student-t nu=3 MLE) for:
         d = a0 + a1 * (lam + u * c(K * a0) * lam / (1 + lam)) + tau2 * lam^2,
@@ -1552,11 +1800,22 @@ def fit_spectral_basis_is(
         wnp = wn_all
         wp_raw = w
 
+    c3_is_vec = False
     if robust and wp_raw.size > 0 and bool(np.any(wp_raw > 1.5)):
         c3_v = np.full(wp_raw.shape, c3, dtype=np.float64)
         for j_m in np.flatnonzero(wp_raw > 1.5):
             c3_v[j_m] = 3.0 * _student_t3_mult_scale(max(2, int(round(float(wp_raw[j_m])))))
         c3 = c3_v
+        c3_is_vec = True
+
+    if use_native and _native.native_available():
+        c3_arr = c3 if c3_is_vec else np.array([float(c3)], dtype=np.float64)
+        th_nat = _native.fit_spectral_is(
+            lp, qp, wnp, c3_arr, has_null, w0_n, q0_n, w_tot, K,
+            allow_tau, robust, allow_res, c3_is_vec,
+        )
+        if th_nat is not None:
+            return th_nat
 
     wnp_q = wnp * qp
     lp2 = lp * lp
@@ -1905,19 +2164,202 @@ def fit_spectral_basis_is(
             out[3] = x[3]
         return out, f0
 
+    def _solve_no_a0(a1_init: float, t2_init: float, use_tau: bool) -> tuple[float, float, float]:
+        # Exact Newton + L-BFGS-B fallback for nested no-mismatch submodel H1: a0 = 0, a_res = 0.
+        a1 = max(float(a1_init), 1.0)
+        t2 = max(float(t2_init), 0.0) if use_tau else 0.0
+
+        def _ob_n0(v1: float, v2: float) -> float:
+            d = v1 * lp + (v2 * lp2 if use_tau else 0.0)
+            np.maximum(d, 1e-12, out=d)
+            if not robust:
+                return float(np.dot(wnp, np.log(d)) + np.dot(wnp_q, 1.0 / d))
+            return float(np.dot(wnp, np.log(d) + 4.0 * np.log1p(qp / (c3 * d))))
+
+        def _ev_n0(v1: float, v2: float, use_fi: bool = False):
+            d = v1 * lp + (v2 * lp2 if use_tau else 0.0)
+            np.maximum(d, 1e-12, out=d)
+            inv = 1.0 / d
+            inv2 = inv * inv
+            if not robust:
+                f0 = float(np.dot(wnp, np.log(d)) + np.dot(wnp_q, inv))
+                g_w = wnp * inv - wnp_q * inv2
+                hw = (wnp * inv2) if use_fi else (wnp * (2.0 * qp * inv - 1.0) * inv2)
+            else:
+                qd = qp * inv
+                inv_den = 1.0 / (c3 + qd)
+                f0 = float(np.dot(wnp, np.log(d) + 4.0 * np.log1p(qd / c3)))
+                g_w = wnp * inv * (1.0 - 4.0 * qd * inv_den)
+                hw = wnp * inv2 * (4.0 * qd * (2.0 * c3 + qd) * (inv_den * inv_den) - 1.0)
+                if use_fi:
+                    np.maximum(hw, 1e-14, out=hw)
+            g1 = float(np.dot(g_w, lp))
+            h11 = float(np.dot(hw, lp2))
+            if use_tau:
+                g2 = float(np.dot(g_w, lp2))
+                h12 = float(np.dot(hw, lp3))
+                h22 = float(np.dot(hw, lp4))
+                return f0, (g1, g2), ((h11, h12), (h12, h22))
+            return f0, (g1,), ((h11,),)
+
+        f_cur = _ob_n0(a1, t2)
+        g_n: tuple[float, ...] = (0.0, 0.0) if use_tau else (0.0,)
+        fi_idx: list[int] = []
+        for _ in range(25):
+            f_cur, g_n, H_n = _ev_n0(a1, t2, use_fi=False)
+            fi_idx = []
+            if a1 > 1.0 + 1e-13 or g_n[0] < 0.0:
+                fi_idx.append(0)
+            if use_tau and (t2 > 1e-13 or g_n[1] < 0.0):
+                fi_idx.append(1)
+            if not fi_idx or max(abs(g_n[i]) for i in fi_idx) < 1e-12:
+                break
+            sf = _solve_spd_small(H_n, g_n, fi_idx)
+            if sf is None or sum(g_n[i] * sv for i, sv in zip(fi_idx, sf)) >= 0.0:
+                _, _, H_fi = _ev_n0(a1, t2, use_fi=True)
+                sf = _solve_spd_small(H_fi, g_n, fi_idx)
+                if sf is None:
+                    break
+            s1 = s2 = 0.0
+            for idx_i, sv in zip(fi_idx, sf):
+                if idx_i == 0:
+                    s1 = sv
+                else:
+                    s2 = sv
+            alpha = 1.0
+            acc = False
+            while alpha > 1e-8:
+                n1 = max(a1 + alpha * s1, 1.0)
+                n2 = max(t2 + alpha * s2, 0.0) if use_tau else 0.0
+                fn = _ob_n0(n1, n2)
+                if fn <= f_cur - 1e-15 or (fn <= f_cur + 1e-14 * max(1.0, abs(f_cur)) and max(abs(n1 - a1), abs(n2 - t2)) < 1e-7):
+                    a1, t2, f_cur = n1, n2, fn
+                    acc = True
+                    break
+                alpha *= 0.5
+            if not acc:
+                break
+        if fi_idx and max(abs(g_n[i]) for i in fi_idx) >= 1e-10:
+            from scipy.optimize import minimize
+            x_in = np.array([a1, t2] if use_tau else [a1], dtype=np.float64)
+            lb_n = np.array([1.0, 0.0] if use_tau else [1.0], dtype=np.float64)
+            bnds_n = [(1.0, None), (0.0, None)] if use_tau else [(1.0, None)]
+
+            def _fg_n(xv: np.ndarray) -> tuple[float, np.ndarray]:
+                fv, gv, _ = _ev_n0(float(xv[0]), float(xv[1]) if use_tau else 0.0, use_fi=True)
+                return fv, np.array(gv, dtype=np.float64)
+
+            rn = minimize(_fg_n, x_in, jac=True, method="L-BFGS-B", bounds=bnds_n, options={"maxiter": 80, "ftol": 1e-15, "gtol": 1e-13})
+            if np.all(np.isfinite(rn.x)):
+                xc = np.maximum(rn.x, lb_n)
+                fc = _ob_n0(float(xc[0]), float(xc[1]) if use_tau else 0.0)
+                if fc <= f_cur:
+                    a1 = float(xc[0])
+                    t2 = float(xc[1]) if use_tau else 0.0
+                    f_cur = fc
+        return a1, t2, f_cur
+
+    def _solve_base_tau(t2_init: float) -> tuple[float, float]:
+        # Exact 1D Newton solver for nested unit-noise baseline H0: a0 = 0, a_res = 0, a1 = 1, tau2 >= 0.
+        t2 = max(float(t2_init), 0.0)
+
+        def _ob0(v2: float) -> float:
+            d = lp + v2 * lp2
+            np.maximum(d, 1e-12, out=d)
+            if not robust:
+                return float(np.dot(wnp, np.log(d)) + np.dot(wnp_q, 1.0 / d))
+            return float(np.dot(wnp, np.log(d) + 4.0 * np.log1p(qp / (c3 * d))))
+
+        f_cur = _ob0(t2)
+        for _ in range(25):
+            d = lp + t2 * lp2
+            np.maximum(d, 1e-12, out=d)
+            inv = 1.0 / d
+            inv2 = inv * inv
+            if not robust:
+                g_w = wnp * inv - wnp_q * inv2
+                hw = wnp * (2.0 * qp * inv - 1.0) * inv2
+            else:
+                qd = qp * inv
+                inv_den = 1.0 / (c3 + qd)
+                g_w = wnp * inv * (1.0 - 4.0 * qd * inv_den)
+                hw = wnp * inv2 * (4.0 * qd * (2.0 * c3 + qd) * (inv_den * inv_den) - 1.0)
+            g_s = float(np.dot(g_w, lp2))
+            if (t2 <= 1e-13 and g_s >= 0.0) or abs(g_s) < 1e-12:
+                break
+            h_s = float(np.dot(hw, lp4))
+            if h_s <= 1e-14:
+                h_s = float(np.dot(wnp * inv2, lp4)) if not robust else float(np.dot(np.maximum(hw, 1e-14), lp4))
+            if h_s <= 1e-18:
+                break
+            step = -g_s / h_s
+            alpha = 1.0
+            acc = False
+            while alpha > 1e-8:
+                n2 = max(t2 + alpha * step, 0.0)
+                fn = _ob0(n2)
+                if fn <= f_cur - 1e-15 or (fn <= f_cur + 1e-14 * max(1.0, abs(f_cur)) and abs(n2 - t2) < 1e-7):
+                    t2, f_cur = n2, fn
+                    acc = True
+                    break
+                alpha *= 0.5
+            if not acc:
+                break
+        return t2, f_cur
+
+    def _apply_identifiability_shrink(out_v: np.ndarray, f_full: float, use_tau: bool) -> np.ndarray:
+        # Smooth zero-constant nested likelihood-ratio weighting when ker(R) carries no mismatch energy:
+        # H0 (a0=0, a1=1, tau2>=0) -> H1 (a0=0, a1>=1, tau2>=0) -> H2 (full), weighted by
+        # 1 - L_sub / L_full = -expm1(-0.5 * LR). On flat/near-identity spectra where (a0, a1, tau2)
+        # are collinear, LR -> 0 smoothly routes unidentifiable excess variance into tau2 (s=0, a1=1)
+        # with zero spectral-span cutoffs or boundary cliffs.
+        if (has_null and q0_n > 0.0) or lp.size == 0:
+            return out_v
+        a0_f, ar_f, a1_f = float(out_v[0]), float(out_v[1]), float(out_v[2])
+        t2_f = float(out_v[3]) if use_tau else 0.0
+        if a0_f <= 0.0 and (not use_tau or a1_f <= 1.0):
+            return out_v
+        if a0_f > 0.0:
+            a1_1, t2_1, f1 = _solve_no_a0(a1_f, t2_f + a0_f, use_tau)
+            if use_tau:
+                a1_1b, t2_1b, f1b = _solve_no_a0(a1_f + a0_f, t2_f, True)
+                if f1b < f1:
+                    a1_1, t2_1, f1 = a1_1b, t2_1b, f1b
+            lr_a0 = max(0.0, w_tot * (f1 - f_full))
+            wa0 = -math.expm1(-0.5 * lr_a0)
+        else:
+            a1_1, t2_1, f1 = a1_f, t2_f, f_full
+            wa0 = 0.0
+        if use_tau and a1_1 > 1.0:
+            t2_0, f0 = _solve_base_tau(t2_1 + max(0.0, a1_1 - 1.0))
+            lr_a1 = max(0.0, w_tot * (f0 - f1))
+            wa1 = -math.expm1(-0.5 * lr_a1)
+            a1_01 = (1.0 - wa1) * 1.0 + wa1 * a1_1
+            t2_01 = (1.0 - wa1) * t2_0 + wa1 * t2_1
+        else:
+            a1_01, t2_01 = a1_1, t2_1
+        res_out = out_v.copy()
+        res_out[0] = wa0 * a0_f
+        res_out[1] = wa0 * ar_f
+        res_out[2] = (1.0 - wa0) * a1_01 + wa0 * a1_f
+        if use_tau:
+            res_out[3] = (1.0 - wa0) * t2_01 + wa0 * t2_f
+        return res_out
+
     if not allow_res:
-        x3, _ = _solve_3_mode(allow_tau)
+        x3, f3 = _solve_3_mode(allow_tau)
         out = np.empty(4 if allow_tau else 3, dtype=np.float64)
         out[0] = x3[0]
         out[1] = 0.0
         out[2] = x3[1]
         if allow_tau:
             out[3] = x3[2]
-        return out
+        return _apply_identifiability_shrink(out, f3, allow_tau)
     if not allow_tau:
-        out, _ = _fit_4_mode(False)
-        return out
+        out, f_nt = _fit_4_mode(False)
+        return _apply_identifiability_shrink(out, f_nt, False)
     out_tau, f_tau = _fit_4_mode(True)
+    out_tau = _apply_identifiability_shrink(out_tau, f_tau, True)
     if robust or out_tau[3] <= 0.0:
         return out_tau
     # Smooth zero-constant Self-Liang boundary likelihood-ratio weight q_tau = sigmoid(2*delta_ll)

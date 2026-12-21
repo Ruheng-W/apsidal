@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 from scipy.optimize import minimize
+from scipy.special import exp1
 
 from . import _native
 from ._spectral import (
@@ -31,6 +32,8 @@ from ._types import FineMapResult
 _CHI2_1_MEDIAN = 0.454936423119572
 _SER_U25 = np.linspace(0.0, 1.0, 25, dtype=np.float64)
 _SER_U13 = np.linspace(0.0, 1.0, 13, dtype=np.float64)
+_SER_U13_INNER = _SER_U13[np.array([1, 2, 3, 4, 5, 7, 8, 9, 10, 11], dtype=np.int64)]
+_SER_U13_EDGE = _SER_U13[1:-1]
 _SER_NATIVE_MIN_P = 4096  # SIMD NumPy beats scalar-loop C++ below 4096 SNPs
 
 
@@ -45,55 +48,85 @@ def _ser_step(
 
     Returns (alpha, mu, mu2, lbf_var, lbf_model, V_opt).
     """
+    if use_native:
+        nat = _native.ser_step(a, c, log_pi, _SER_U25, _SER_U13, n_threads)
+        if nat is not None:
+            return nat
     p = a.shape[0]
-    a_safe = np.maximum(a, 0.0)
-    pos = (a_safe > 1e-12) & np.isfinite(log_pi) & (log_pi > -1e9)
-    if not np.any(pos):
-        alpha = softmax_1d(log_pi)
-        zeros = np.zeros(p, dtype=np.float64)
-        return alpha, zeros, zeros, zeros, 0.0, 0.0
+    a_min = float(a.min()) if p > 0 else 0.0
+    lp_min = float(log_pi.min()) if p > 0 else -np.inf
+    lp_max = float(log_pi.max()) if p > 0 else -np.inf
+    all_pos = (
+        p > 0
+        and a_min > 1e-12
+        and lp_min > -1e9
+        and math.isfinite(lp_min)
+        and math.isfinite(lp_max)
+    )
+    if all_pos:
+        a_pos = a
+        c_pos = c
+        lp_pos = log_pi
+        z2_pos = (c_pos * c_pos) / a_pos
+        v_max = float((np.maximum(0.0, z2_pos - 1.0) / a_pos).max())
+        if v_max <= 1e-12:
+            alpha = softmax_1d(log_pi)
+            zeros = np.zeros(p, dtype=np.float64)
+            return alpha, zeros, zeros, zeros, 0.0, 0.0
+        a_min_pos = a_min
+        pos = None
+    else:
+        a_safe = np.maximum(a, 0.0)
+        pos = (a_safe > 1e-12) & np.isfinite(log_pi) & (log_pi > -1e9)
+        if not np.any(pos):
+            alpha = softmax_1d(log_pi)
+            zeros = np.zeros(p, dtype=np.float64)
+            return alpha, zeros, zeros, zeros, 0.0, 0.0
+        a_pos = a_safe[pos]
+        c_pos = c[pos]
+        lp_pos = log_pi[pos]
+        z2_pos = (c_pos * c_pos) / a_pos
+        v_max = float((np.maximum(0.0, z2_pos - 1.0) / a_pos).max())
+        if v_max <= 1e-12:
+            alpha = softmax_1d(log_pi)
+            zeros = np.zeros(p, dtype=np.float64)
+            return alpha, zeros, zeros, zeros, 0.0, 0.0
+        a_min_pos = float(a_pos.min())
 
-    # Data-driven upper scale for prior variance V from sufficient statistics
-    z2_eff = np.zeros(p, dtype=np.float64)
-    z2_eff[pos] = (c[pos] * c[pos]) / a_safe[pos]
-    v_mle = np.zeros(p, dtype=np.float64)
-    v_mle[pos] = np.maximum(0.0, z2_eff[pos] - 1.0) / a_safe[pos]
-    v_max = float(np.max(v_mle))
-    if v_max <= 1e-12:
-        alpha = softmax_1d(log_pi)
-        zeros = np.zeros(p, dtype=np.float64)
-        return alpha, zeros, zeros, zeros, 0.0, 0.0
-
-    v_hi = max(v_max * 4.0, 1.0 / max(float(np.min(a_safe[pos])), 1e-6))
+    v_hi = max(v_max * 4.0, 1.0 / max(a_min_pos, 1e-6))
     v_lo = max(1e-6, v_hi * 1e-8)
 
-    # Coarse log-grid over V > 0
+    # Coarse log-grid over V > 0 (in-place SIMD NumPy, zero redundant temporaries)
     v_grid = v_lo * np.exp(_SER_U25 * math.log(v_hi / v_lo))
-    a_pos = a_safe[pos]
-    z2_pos = z2_eff[pos]
-    lp_pos = log_pi[pos]
     lp_norm = logsumexp_1d(lp_pos)
-    obj_g = _native.ser_grid(a_pos, z2_pos, lp_pos, v_grid, lp_norm, n_threads) if use_native else None
-    if obj_g is None:
-        av = v_grid[:, None] * a_pos[None, :]
-        shifted = lp_pos[None, :] + 0.5 * (-np.log1p(av) + z2_pos[None, :] * (av / (1.0 + av)))
-        mx = np.max(shifted, axis=1, keepdims=True)
-        obj_g = (mx[:, 0] + np.log(np.sum(np.exp(shifted - mx), axis=1))) - lp_norm
+
+    def _eval_grid_inplace(vg: np.ndarray) -> np.ndarray:
+        av = np.outer(vg, a_pos)
+        tmp = np.log1p(av)
+        one_p = av + 1.0
+        av /= one_p
+        av *= z2_pos
+        av -= tmp
+        av *= 0.5
+        av += lp_pos
+        mx = av.max(axis=1)
+        av -= mx[:, None]
+        np.exp(av, out=av)
+        return (mx + np.log(av.sum(axis=1))) - lp_norm
+
+    obj_g = _eval_grid_inplace(v_grid)
     best_i = int(np.argmax(obj_g))
     best_obj = float(obj_g[best_i])
     best_v = float(v_grid[best_i])
 
-    # Fine local log-grid refinement around best_v
+    # Fine local log-grid refinement around best_v (skip endpoints/center already in v_grid)
     lo_i = max(0, best_i - 1)
     hi_i = min(len(v_grid) - 1, best_i + 1)
-    v_f0 = float(v_grid[lo_i]); v_fine = v_f0 * np.exp(_SER_U13 * math.log(max(float(v_grid[hi_i]) / v_f0, 1.0)))
-    obj_f = _native.ser_grid(a_pos, z2_pos, lp_pos, v_fine, lp_norm, n_threads) if use_native else None
-    if obj_f is None:
-        av_f = v_fine[:, None] * a_pos[None, :]
-        lbf_f = 0.5 * (-np.log1p(av_f) + z2_pos[None, :] * (av_f / (1.0 + av_f)))
-        sh_f = lp_pos[None, :] + lbf_f
-        mx_f = np.max(sh_f, axis=1, keepdims=True)
-        obj_f = (mx_f[:, 0] + np.log(np.sum(np.exp(sh_f - mx_f), axis=1))) - lp_norm
+    v_f0 = float(v_grid[lo_i])
+    log_fr = math.log(max(float(v_grid[hi_i]) / v_f0, 1.0))
+    u_f = _SER_U13_INNER if (0 < best_i < 24) else _SER_U13_EDGE
+    v_fine = v_f0 * np.exp(u_f * log_fr)
+    obj_f = _eval_grid_inplace(v_fine)
     bf_i = int(np.argmax(obj_f))
     if float(obj_f[bf_i]) > best_obj:
         best_obj = float(obj_f[bf_i])
@@ -105,19 +138,34 @@ def _ser_step(
         zeros = np.zeros(p, dtype=np.float64)
         return alpha, zeros, zeros, zeros, 0.0, 0.0
 
-    av_opt = a_safe * best_v
-    lbf_var = np.zeros(p, dtype=np.float64)
-    lbf_var[pos] = 0.5 * (
-        -np.log1p(av_opt[pos]) + z2_eff[pos] * (av_opt[pos] / (1.0 + av_opt[pos]))
-    )
-    post_var = np.zeros(p, dtype=np.float64)
-    post_var[pos] = best_v / (1.0 + av_opt[pos])
-    mu = post_var * c
-    mu2 = mu * mu + post_var
+    av_opt = a_pos * best_v
+    inv1p = 1.0 / (1.0 + av_opt)
+    lbf_p = 0.5 * (-np.log1p(av_opt) + z2_pos * (av_opt * inv1p))
+    pv_p = best_v * inv1p
+    mu_p = pv_p * c_pos
+    mu2_p = mu_p * mu_p + pv_p
+    logit_p = lp_pos + lbf_p
+    mx_l = float(logit_p.max())
+    if not math.isfinite(mx_l):
+        al_p = np.full_like(logit_p, 1.0 / max(1, logit_p.size), dtype=np.float64)
+        lbf_model = mx_l - lp_norm
+    else:
+        ex_l = np.exp(logit_p - mx_l)
+        s_l = float(ex_l.sum())
+        lbf_model = (mx_l + math.log(s_l)) - lp_norm
+        al_p = ex_l / s_l if (s_l > 0.0 and math.isfinite(s_l)) else np.full_like(logit_p, 1.0 / max(1, logit_p.size), dtype=np.float64)
 
-    logit = np.where(pos, log_pi + lbf_var, -np.inf)
-    alpha = softmax_1d(logit)
-    lbf_model = logsumexp_1d(logit) - logsumexp_1d(np.where(pos, log_pi, -np.inf))
+    if all_pos:
+        return al_p, mu_p, mu2_p, lbf_p, float(lbf_model), float(best_v)
+    assert pos is not None
+    alpha = np.zeros(p, dtype=np.float64)
+    alpha[pos] = al_p
+    mu = np.zeros(p, dtype=np.float64)
+    mu[pos] = mu_p
+    mu2 = np.zeros(p, dtype=np.float64)
+    mu2[pos] = mu2_p
+    lbf_var = np.zeros(p, dtype=np.float64)
+    lbf_var[pos] = lbf_p
     return alpha, mu, mu2, lbf_var, float(lbf_model), float(best_v)
 
 
@@ -195,7 +243,7 @@ def _estimate_noise_4(
     fit_tau = bool(allow_tau or robust_sigma)
     th = fit_spectral_basis_is(
         la, qa, wa, allow_tau=fit_tau, is_null=is_null_v, robust=robust_sigma,
-        p_tot=float(p_tot),
+        p_tot=float(p_tot), use_native=use_native,
     )
     a0, a_res, a1 = float(th[0]), float(th[1]), float(th[2])
     t2 = float(th[3]) if allow_tau else 0.0
@@ -275,7 +323,7 @@ def _estimate_noise_params(
             is_null_v = np.concatenate(([True], is_null_v))
         th = fit_spectral_basis_is(
             la, qa, wa, allow_tau=allow_tau, is_null=is_null_v, robust=False,
-            p_tot=float(p_tot), allow_res=False,
+            p_tot=float(p_tot), allow_res=False, use_native=use_native,
         )
         a0, a1 = float(th[0]), float(th[2])
         tau2_out = float(th[3]) if allow_tau else 0.0
@@ -413,6 +461,69 @@ def _estimate_robust_s_loo(
     return float(math.exp(hi))
 
 
+def _llr_sigma_unif(
+    diff: np.ndarray,
+    p_diag: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+) -> np.ndarray:
+    """Exact log-likelihood ratio of N(0, s^2) integrated over flat SD prior s ~ Uniform(sqrt(v0), sqrt(v1))
+    relative to N(0, 1/p_diag). Closed form via exponential integral exp1; continuous limit N(0, v0) as v1 -> v0."""
+    d2 = diff * diff
+    s0 = np.sqrt(v0)
+    s1 = np.sqrt(v1)
+    vm = 0.5 * (v0 + v1)
+    llr = 0.5 * (-np.log(p_diag * vm) + p_diag * d2 - d2 / vm)
+    wide = s1 > s0 * (1.0 + 1e-4)
+    if not np.any(wide):
+        return llr
+    ad = np.abs(diff[wide])
+    pd_w = p_diag[wide]
+    v0_w = v0[wide]
+    v1_w = v1[wide]
+    s0_w = s0[wide]
+    s1_w = s1[wide]
+    d2_w = d2[wide]
+    ds = s1_w - s0_w
+    out = np.empty_like(ad)
+    tiny = ad < 1e-12
+    if np.any(tiny):
+        log_pmis_t = np.log(np.log(s1_w[tiny] / s0_w[tiny])) - 0.5 * math.log(2.0 * math.pi) - np.log(ds[tiny])
+        log_p0_t = 0.5 * np.log(pd_w[tiny] / (2.0 * math.pi))
+        out[tiny] = log_pmis_t - log_p0_t
+    nt = ~tiny
+    if np.any(nt):
+        pd_n = pd_w[nt]
+        v0_n = v0_w[nt]
+        v1_n = v1_w[nt]
+        d2_n = d2_w[nt]
+        ds_n = ds[nt]
+        t0 = 0.5 * d2_n / v0_n
+        t1 = 0.5 * d2_n / v1_n
+
+        def _scaled_e1(t_arr: np.ndarray) -> np.ndarray:
+            res = np.empty_like(t_arr)
+            lo = t_arr < 30.0
+            if np.any(lo):
+                tl = t_arr[lo]
+                res[lo] = np.exp(tl) * exp1(tl)
+            hi = ~lo
+            if np.any(hi):
+                inv = 1.0 / t_arr[hi]
+                res[hi] = inv * (1.0 - inv * (1.0 - inv * (2.0 - inv * (6.0 - 24.0 * inv))))
+            return res
+
+        e1_1 = _scaled_e1(t1)
+        e1_0 = _scaled_e1(t0)
+        dt = np.minimum(t0 - t1, 700.0)
+        num = np.maximum(e1_1 - np.exp(-dt) * e1_0, 1e-300)
+        log_pmis = -t1 + np.log(num) - np.log(2.0 * math.sqrt(2.0 * math.pi) * ds_n)
+        log_p0 = 0.5 * np.log(pd_n / (2.0 * math.pi)) - 0.5 * pd_n * d2_n
+        out[nt] = log_pmis - log_p0
+    llr[wide] = out
+    return llr
+
+
 def _score_corruption_against(
     spec: SpectralLD,
     z_test: np.ndarray,
@@ -422,6 +533,8 @@ def _score_corruption_against(
     inv_d: np.ndarray,
     z_ref: np.ndarray | None = None,
     inv_d_tail: float = 0.0,
+    s_eff: float | None = None,
+    local_mismatch_scale: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute exact 4-state (clean, flip, outlier, causal) posterior for z_test given ref field.
 
@@ -443,9 +556,13 @@ def _score_corruption_against(
 
     # State 2: localized outlier spike eta_j ~ N(0, V_out)
     v_out = max(36.0, float(np.percentile(z_test * z_test, 99.0)))
-    pv = p_diag * v_out
-    pr_test = diff_test * p_diag
-    llr_out = 0.5 * (-np.log1p(pv) + (pr_test * pr_test) * v_out / (1.0 + pv))
+    inv_pd = 1.0 / p_diag
+    if local_mismatch_scale and v_out > 36.0 * (1.0 + 1e-4):
+        llr_out = _llr_sigma_unif(diff_test, p_diag, inv_pd + 36.0, inv_pd + v_out)
+    else:
+        pv = p_diag * v_out
+        pr_test = diff_test * p_diag
+        llr_out = 0.5 * (-np.log1p(pv) + (pr_test * pr_test) * v_out / (1.0 + pv))
 
     # State 3: true causal effect beta_j ~ N(0, V_c) (protects genuine causal variants)
     c_c = spec.c_matvec(base, ur_ref, lam, inv_d, inv_d_tail)
@@ -457,25 +574,63 @@ def _score_corruption_against(
     av = a_c * v_c
     llr_cau = 0.5 * (-np.log1p(av) + (c_c * c_c) * v_c / (1.0 + av))
 
-    # State 4: local LD-mismatch (clean unit-variance z ~ N(0, I) whose reference LD row is perturbed;
-    # exact LOO residual variance = (P^2)_{jj} / P_{jj}^2 = 1 + ||w_j||_2^2)
+    # State 4: local LD-mismatch (clean z whose reference LD row is perturbed;
+    # base LOO residual variance v0 = (P^2)_{jj} / P_{jj}^2 = 1 + ||w_j||_2^2).
     d_cur = 1.0 / np.maximum(inv_d, 1e-12)
     dt_cur = (1.0 / inv_d_tail) if (spec.is_thin and inv_d_tail > 0.0) else 0.0
     v_sig = np.maximum(spec.precision_diag(d_cur, dt_cur), 1.0)
     p2_diag = np.maximum(spec.precision_diag(inv_d * inv_d, inv_d_tail * inv_d_tail), p_diag * p_diag)
-    v_tot = np.maximum(p2_diag / (p_diag * p_diag), 1.0 / p_diag)
-    llr_mis = 0.5 * (-np.log(p_diag * v_tot) + p_diag * (diff_test * diff_test) - (diff_test * diff_test) / v_tot)
+    w2_plus1 = p2_diag / (p_diag * p_diag)
+    v0 = np.maximum(w2_plus1, inv_pd)
 
     # Conservative symmetric empirical-Bayes priors (1-step update without cascades)
-    d_min = float(np.min(d_cur)) if d_cur.size > 0 else (dt_cur if dt_cur > 0.0 else 1.0)
-    if dt_cur > 0.0:
-        d_min = min(d_min, dt_cur)
-    s_est = d_min / max(1.0, float(np.median(v_sig)))
+    if local_mismatch_scale and s_eff is not None:
+        s_est = float(s_eff)
+    else:
+        d_min = float(np.min(d_cur)) if d_cur.size > 0 else (dt_cur if dt_cur > 0.0 else 1.0)
+        if dt_cur > 0.0:
+            d_min = min(d_min, dt_cur)
+        s_est = d_min / max(1.0, float(np.median(v_sig)))
     pi_f = 0.002
     pi_o = 0.002
     pi_c = min(0.02, 2.0 / p)
     pi_m = min(0.5, max(pi_o, s_est))
     pi_0 = max(1e-6, 1.0 - pi_f - pi_o - pi_c - pi_m)
+
+    if local_mismatch_scale:
+        # Marginalize State 4 over flat SD prior across [sqrt(v0), sqrt(v1)], where
+        # v1 = v0 + max(0, sum_{k!=j} w_{jk}^2 base_k^2 - ||w_j||_2^2) depends strictly on base_{-j}.
+        # Exact algebraic bound: if both State 1 and State 2 logits <= lp0 - log(2), then
+        # fp + op < 0.5 identically regardless of llr_mis; skip exact column matvec there.
+        lp0_b = math.log(max(pi_0, 1e-12)) - math.log(2.0)
+        lpf_b = math.log(max(pi_f, 1e-12))
+        lpo_b = math.log(max(pi_o, 1e-12))
+        v1 = v0.copy()
+        cand_m = np.flatnonzero(
+            (diff_test * diff_test > v0)
+            & ((lpo_b + llr_out > lp0_b) | (lpf_b + llr_flip > lp0_b))
+        )
+        if cand_m.size > 0:
+            w2_only = np.maximum(0.0, w2_plus1 - 1.0)
+            base_sq = base * base
+            if (not spec.is_thin) and cand_m.size > 32 and p <= 2048:
+                P_mat = (spec.U * inv_d) @ spec.U.T
+                p_sub = P_mat[cand_m]
+                sand = ((p_sub * p_sub) @ base_sq) / (p_diag[cand_m] * p_diag[cand_m]) - base_sq[cand_m]
+            else:
+                sand = np.empty(cand_m.size, dtype=np.float64)
+                ej = np.zeros(p, dtype=np.float64)
+                for idx_c, j in enumerate(cand_m):
+                    ej[j] = 1.0
+                    p_col = spec.precision_matvec(ej, spec.U[j], inv_d, inv_d_tail)
+                    ej[j] = 0.0
+                    w_j = -p_col / p_diag[j]
+                    w_j[j] = 0.0
+                    sand[idx_c] = float(np.dot(w_j * w_j, base_sq))
+            v1[cand_m] = v0[cand_m] + np.maximum(0.0, sand - w2_only[cand_m])
+        llr_mis = _llr_sigma_unif(diff_test, p_diag, v0, v1)
+    else:
+        llr_mis = 0.5 * (-np.log(p_diag * v0) + p_diag * (diff_test * diff_test) - (diff_test * diff_test) / v0)
     logits = np.stack(
         [
             np.full(p, math.log(max(pi_0, 1e-12))),
@@ -503,6 +658,7 @@ def _corruption_estep(
     s_rob: float,
     tau2: float,
     score_only: bool = False,
+    local_mismatch_scale: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Sequential, tie-safe coordinate repair of localized allele flips and outlier spikes.
 
@@ -524,7 +680,7 @@ def _corruption_estep(
     a_c = np.maximum(spec.a_diag(lam, inv_d, inv_d_tail), 1e-12)
 
     if score_only:
-        fp, op, _, _ = _score_corruption_against(spec, z, ur, p_diag, a_c, inv_d, inv_d_tail=inv_d_tail)
+        fp, op, _, _ = _score_corruption_against(spec, z, ur, p_diag, a_c, inv_d, inv_d_tail=inv_d_tail, s_eff=s_eff, local_mismatch_scale=local_mismatch_scale)
         return z.copy(), fp, op, zeros
 
     z_eff = z.copy()
@@ -538,7 +694,7 @@ def _corruption_estep(
     tagged = (p_diag * max(1.0, sigma2)) > 1.4
 
     for _ in range(max_repairs):
-        fp, op, pred, cor_odds = _score_corruption_against(spec, z_eff, ur_cur, p_diag, a_c, inv_d, inv_d_tail=inv_d_tail)
+        fp, op, pred, cor_odds = _score_corruption_against(spec, z_eff, ur_cur, p_diag, a_c, inv_d, inv_d_tail=inv_d_tail, s_eff=s_eff, local_mismatch_scale=local_mismatch_scale)
         score = np.where((~repaired) & tagged & ((fp + op) >= 0.5), cor_odds, -np.inf)
         best = float(np.max(score))
         if not np.isfinite(best) or best <= 0.0:
@@ -571,7 +727,7 @@ def _corruption_estep(
 
     # Score original z against the clean repaired neighborhood (calibrated, cascade-free)
     fp_out, op_out, _, _ = _score_corruption_against(
-        spec, z, ur_cur, p_diag, a_c, inv_d, z_ref=z_eff, inv_d_tail=inv_d_tail
+        spec, z, ur_cur, p_diag, a_c, inv_d, z_ref=z_eff, inv_d_tail=inv_d_tail, s_eff=s_eff, local_mismatch_scale=local_mismatch_scale
     )
     return z_eff, np.clip(fp_out, 0.0, 1.0), np.clip(op_out, 0.0, 1.0), zeros
 
@@ -598,27 +754,27 @@ def _compute_expected_spectral_energy(
     alphas: list[np.ndarray],
     mus: list[np.ndarray],
     mu2s: list[np.ndarray],
+    ubs: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact variational E_q[(U^T (z - R b))_k^2] and spectral residual ur."""
     p = lam.shape[0]
     ub_sum = np.zeros(p, dtype=np.float64)
     var_sum = np.zeros(p, dtype=np.float64)
-    for alpha, mu, mu2 in zip(alphas, mus, mu2s):
+    for idx_c, (alpha, mu, mu2) in enumerate(zip(alphas, mus, mu2s)):
         nz = np.flatnonzero(alpha > 1e-12)
         if nz.size == 0:
             continue
         if nz.size == 1:
             j = int(nz[0])
             aj = float(alpha[j])
-            mj = float(mu[j])
-            ub_l = U[j] * (aj * mj)
+            ub_l = ubs[idx_c] if ubs is not None else (U[j] * (aj * float(mu[j])))
             eb2_l = U2[j] * (aj * float(mu2[j]))
         elif nz.size < (p >> 2):
             an = alpha[nz]
-            ub_l = (an * mu[nz]) @ U[nz]
+            ub_l = ubs[idx_c] if ubs is not None else ((an * mu[nz]) @ U[nz])
             eb2_l = (an * mu2[nz]) @ U2[nz]
         else:
-            ub_l = (alpha * mu) @ U
+            ub_l = ubs[idx_c] if ubs is not None else ((alpha * mu) @ U)
             eb2_l = (alpha * mu2) @ U2
         ub_sum += ub_l
         var_sum += np.maximum(0.0, eb2_l - ub_l * ub_l)
@@ -694,9 +850,10 @@ def _compute_expected_spectral_energy_thin(
     lam_clean: np.ndarray | None = None,
     lam_hat_tail: float | None = None,
     c0: float = 0.0,
+    ubs: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray | None]:
     """Compute expected spectral energy on explicit modes plus exact implicit tail energy."""
-    q, ur = _compute_expected_spectral_energy(spec.U, spec.U2, lam, uz, alphas, mus, mu2s)
+    q, ur = _compute_expected_spectral_energy(spec.U, spec.U2, lam, uz, alphas, mus, mu2s, ubs=ubs)
     if not spec.is_thin:
         return q, ur, 0.0, None
     lt_eff = spec.lam_tail if lam_hat_tail is None else float(lam_hat_tail)
@@ -860,6 +1017,9 @@ def _clean_z_bayesian(
     uz_raw: np.ndarray,
     use_native: bool = True,
     n_threads: int = 1,
+    local_mismatch_scale: bool = False,
+    _precomputed_init: tuple[float, float] | None = None,
+    _out_init: list[tuple[float, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]:
     """Exact Bayesian model-averaged sequential repair of localized flips and outlier spikes.
 
@@ -871,13 +1031,18 @@ def _clean_z_bayesian(
     q_raw = uz_raw * uz_raw
     qn_raw = spec.tail_energy_from_z(z, uz_raw)
 
-    s2_0, _, _ = _estimate_noise_params(
-        lam, q_raw, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated,
-        lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads,
-        n_null_implicit=spec.n_null_implicit, q_null_implicit=qn_raw, lam_tail=spec.lam_tail,
-    )
-    sr_0 = _estimate_robust_s_loo(spec, uz_raw, s2_0, z=z)
-    z_c1, fp1, op1, _ = _corruption_estep(spec, z, uz_raw, s2_0, sr_0, 0.0)
+    if _precomputed_init is not None:
+        s2_0, sr_0 = _precomputed_init
+    else:
+        s2_0, _, _ = _estimate_noise_params(
+            lam, q_raw, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated,
+            lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads,
+            n_null_implicit=spec.n_null_implicit, q_null_implicit=qn_raw, lam_tail=spec.lam_tail,
+        )
+        sr_0 = _estimate_robust_s_loo(spec, uz_raw, s2_0, z=z)
+    if _out_init is not None:
+        _out_init.append((s2_0, sr_0))
+    z_c1, fp1, op1, _ = _corruption_estep(spec, z, uz_raw, s2_0, sr_0, 0.0, local_mismatch_scale=local_mismatch_scale)
     uz_c1 = spec.U.T @ z_c1
 
     # Evaluate a second sequential pass whenever pass 1 modified at least one entry;
@@ -891,7 +1056,7 @@ def _clean_z_bayesian(
             n_null_implicit=spec.n_null_implicit, q_null_implicit=qn_c1, lam_tail=spec.lam_tail,
         )
         sr_1 = _estimate_robust_s_loo(spec, uz_c1, s2_1, z=z_c1)
-        z_c2, _, _, _ = _corruption_estep(spec, z_c1, uz_c1, s2_1, sr_1, 0.0)
+        z_c2, _, _, _ = _corruption_estep(spec, z_c1, uz_c1, s2_1, sr_1, 0.0, local_mismatch_scale=local_mismatch_scale)
         uz_c2 = spec.U.T @ z_c2
         # Score original z against final repaired field z_c2
         s_eff2 = max(sr_1, 2e-3)
@@ -900,7 +1065,7 @@ def _clean_z_bayesian(
         inv_dt2 = (1.0 / spectral_variance_scalar(spec.lam_tail, s2_1, s_eff2, 0.0)) if spec.is_thin else 0.0
         pd2 = np.maximum(spec.precision_diag(inv_d2, inv_dt2), 1e-12)
         ac2 = np.maximum(spec.a_diag(lam, inv_d2, inv_dt2), 1e-12)
-        fp2, op2, _, _ = _score_corruption_against(spec, z, uz_c2, pd2, ac2, inv_d2, z_ref=z_c2, inv_d_tail=inv_dt2)
+        fp2, op2, _, _ = _score_corruption_against(spec, z, uz_c2, pd2, ac2, inv_d2, z_ref=z_c2, inv_d_tail=inv_dt2, s_eff=s_eff2, local_mismatch_scale=local_mismatch_scale)
         cands.append((z_c2, np.clip(fp2, 0.0, 1.0), np.clip(op2, 0.0, 1.0), uz_c2, sr_1, s2_1))
 
     best_bf = -np.inf
@@ -1043,7 +1208,7 @@ def _run_ibss_fit(
     c_res = 1.0
 
     lam_max_loc = max(1e-12, float(np.max(lam)) if lam.size > 0 else float(spec.lam_tail))
-    tol_lam_loc = max(1e-6 * lam_max_loc, 4.0 * max(0.0, -spec.lam_min_raw))
+    tol_lam_loc = max(1e-6 * lam_max_loc, max(0.0, -spec.lam_min_raw))
     lam_clean = np.where((lam > tol_lam_loc) | spec.is_isolated, lam, 0.0)
     mean_l2 = (float(np.sum(lam_clean * lam_clean)) + float(spec.n_null_implicit) * (spec.lam_tail * spec.lam_tail)) / float(max(1, spec.p))
     mean_g = (float(np.sum(lam_clean / (1.0 + lam_clean))) + float(spec.n_null_implicit) * (spec.lam_tail / (1.0 + spec.lam_tail))) / float(max(1, spec.p))
@@ -1064,6 +1229,7 @@ def _run_ibss_fit(
     alphas: list[np.ndarray] = []
     mus: list[np.ndarray] = []
     mu2s: list[np.ndarray] = []
+    ubs: list[np.ndarray] = []
     lbf_vars: list[np.ndarray] = []
     lbfs: list[float] = []
     vs: list[float] = []
@@ -1093,33 +1259,36 @@ def _run_ibss_fit(
         al, mu, mu2, lv, lm, vl = _ser_step(a_vec, c_new, lp_init, use_native=ser_nat, n_threads=n_threads)
         if vl <= 0.0 or lm <= lbf_enter:
             break
+        ub_new = _sparse_ut_matvec(U, al, mu)
         alphas.append(al)
         mus.append(mu)
         mu2s.append(mu2)
+        ubs.append(ub_new)
         lbf_vars.append(lv)
         lbfs.append(lm)
         vs.append(vl)
         neg_kls.append(ser_neg_kl(al, mu, mu2, c_new, lm, vl))
-        ur = ur - lam_hat * (_sparse_ut_matvec(U, al, mu))
+        ur = ur - lam_hat * ub_new
         if use_r_vec and r_vec is not None:
             r_vec = r_vec - _sparse_reff_matvec(spec, al, mu, lam_clean, lam_hat, lam_hat_tail, is_mod)
 
         # Coordinate-ascent sweep over existing components (every 2nd step beyond 6; Phase 2 converges all)
         if len(alphas) <= 6 or (len(alphas) % 2 == 0):
           for l_idx in range(len(alphas)):
-              ur_l = ur + lam_hat * (_sparse_ut_matvec(U, alphas[l_idx], mus[l_idx]))
+              ur_l = ur + lam_hat * ubs[l_idx]
               r_l = (r_vec + _sparse_reff_matvec(spec, alphas[l_idx], mus[l_idx], lam_clean, lam_hat, lam_hat_tail, is_mod)) if (use_r_vec and r_vec is not None) else None
               c_l = compute_c(r_l, ur_l)
               al_n, mu_n, mu2_n, lv_n, lm_n, vl_n = _ser_step(a_vec, c_l, lp_init, use_native=ser_nat, n_threads=n_threads)
-              alphas[l_idx], mus[l_idx], mu2s[l_idx] = al_n, mu_n, mu2_n
+              ub_n = _sparse_ut_matvec(U, al_n, mu_n)
+              alphas[l_idx], mus[l_idx], mu2s[l_idx], ubs[l_idx] = al_n, mu_n, mu2_n, ub_n
               lbf_vars[l_idx], lbfs[l_idx], vs[l_idx] = lv_n, lm_n, vl_n
               neg_kls[l_idx] = ser_neg_kl(al_n, mu_n, mu2_n, c_l, lm_n, vl_n)
-              ur = ur_l - lam_hat * (_sparse_ut_matvec(U, al_n, mu_n))
+              ur = ur_l - lam_hat * ub_n
               if use_r_vec and r_l is not None:
                   r_vec = r_l - _sparse_reff_matvec(spec, al_n, mu_n, lam_clean, lam_hat, lam_hat_tail, is_mod)
         n_iter += 1
         if not lock_noise_phase1:
-            q_spec, ur, q_tail, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod)
+            q_spec, ur, q_tail, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod, ubs=ubs)
             sigma2, s_mis, tau2, a_res = _estimate_noise_4(
                 lam, q_spec, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated,
                 lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads,
@@ -1128,9 +1297,9 @@ def _run_ibss_fit(
             lam_hat, lam_hat_tail, is_mod, d_vec, a_vec, w_vec, d_tail, inv_d_tail = spectral_ops(sigma2, s_mis, tau2, a_res)
             use_r_vec = bool(spec.is_thin and lam_hat_tail > 0.0 and z_vec is not None)
             if use_r_vec:
-                _, ur, _, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod)
+                _, ur, _, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod, ubs=ubs)
             else:
-                _, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s)
+                _, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s, ubs=ubs)
                 r_vec = None
 
     # Phase 2: joint IBSS + exact spectral noise EM under unmasked lp_full
@@ -1138,17 +1307,18 @@ def _run_ibss_fit(
         n_iter += 1
         max_diff = 0.0
         for l_idx in range(len(alphas)):
-            ur_l = ur + lam_hat * (_sparse_ut_matvec(U, alphas[l_idx], mus[l_idx]))
+            ur_l = ur + lam_hat * ubs[l_idx]
             r_l = (r_vec + _sparse_reff_matvec(spec, alphas[l_idx], mus[l_idx], lam_clean, lam_hat, lam_hat_tail, is_mod)) if (use_r_vec and r_vec is not None) else None
             c_l = compute_c(r_l, ur_l)
             al_n, mu_n, mu2_n, lv_n, lm_n, vl_n = _ser_step(a_vec, c_l, lp_full, use_native=ser_nat, n_threads=n_threads)
             diff = float(np.max(np.abs(al_n - alphas[l_idx])))
             if diff > max_diff:
                 max_diff = diff
-            alphas[l_idx], mus[l_idx], mu2s[l_idx] = al_n, mu_n, mu2_n
+            ub_n = _sparse_ut_matvec(U, al_n, mu_n)
+            alphas[l_idx], mus[l_idx], mu2s[l_idx], ubs[l_idx] = al_n, mu_n, mu2_n, ub_n
             lbf_vars[l_idx], lbfs[l_idx], vs[l_idx] = lv_n, lm_n, vl_n
             neg_kls[l_idx] = ser_neg_kl(al_n, mu_n, mu2_n, c_l, lm_n, vl_n)
-            ur = ur_l - lam_hat * (_sparse_ut_matvec(U, al_n, mu_n))
+            ur = ur_l - lam_hat * ub_n
             if use_r_vec and r_l is not None:
                 r_vec = r_l - _sparse_reff_matvec(spec, al_n, mu_n, lam_clean, lam_hat, lam_hat_tail, is_mod)
 
@@ -1158,6 +1328,7 @@ def _run_ibss_fit(
             alphas = [alphas[i] for i in keep]
             mus = [mus[i] for i in keep]
             mu2s = [mu2s[i] for i in keep]
+            ubs = [ubs[i] for i in keep]
             lbf_vars = [lbf_vars[i] for i in keep]
             lbfs = [lbfs[i] for i in keep]
             vs = [vs[i] for i in keep]
@@ -1165,7 +1336,7 @@ def _run_ibss_fit(
             max_diff = max(max_diff, 1e-2)
 
         if not lock_noise_phase2:
-            q_spec, ur, q_tail, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod)
+            q_spec, ur, q_tail, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod, ubs=ubs)
             s2_n, sm_n, t2_n, ar_n = _estimate_noise_4(
                 lam, q_spec, allow_tau=True, robust_sigma=False, is_isolated=spec.is_isolated,
                 lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads,
@@ -1181,9 +1352,9 @@ def _run_ibss_fit(
             lam_hat, lam_hat_tail, is_mod, d_vec, a_vec, w_vec, d_tail, inv_d_tail = spectral_ops(sigma2, s_mis, tau2, a_res)
             use_r_vec = bool(spec.is_thin and lam_hat_tail > 0.0 and z_vec is not None)
             if use_r_vec:
-                _, ur, _, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod)
+                _, ur, _, r_vec = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod, ubs=ubs)
             else:
-                _, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s)
+                _, ur = _compute_expected_spectral_energy(U, U2, lam_hat, uz, alphas, mus, mu2s, ubs=ubs)
                 r_vec = None
         else:
             noise_diff = 0.0
@@ -1193,28 +1364,30 @@ def _run_ibss_fit(
                 c_new = compute_c(r_vec, ur)
                 al, mu, mu2, lv, lm, vl = _ser_step(a_vec, c_new, lp_full, use_native=ser_nat, n_threads=n_threads)
                 if vl > 0.0 and lm > log_prior_odds:
+                    ub_new = _sparse_ut_matvec(U, al, mu)
                     alphas.append(al)
                     mus.append(mu)
                     mu2s.append(mu2)
+                    ubs.append(ub_new)
                     lbf_vars.append(lv)
                     lbfs.append(lm)
                     vs.append(vl)
                     neg_kls.append(ser_neg_kl(al, mu, mu2, c_new, lm, vl))
-                    ur = ur - lam_hat * (_sparse_ut_matvec(U, al, mu))
+                    ur = ur - lam_hat * ub_new
                     if use_r_vec and r_vec is not None:
                         r_vec = r_vec - _sparse_reff_matvec(spec, al, mu, lam_clean, lam_hat, lam_hat_tail, is_mod)
                     continue
             converged = True
             break
 
-    q_final, ur_final, q_tail_final, r_final = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod)
+    q_final, ur_final, q_tail_final, r_final = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod, ubs=ubs)
     # Recompute exact neg_kls at converged (a_vec, ur_final) for strict ELBO comparability
     exact_nkls: list[float] = []
     for l_idx in range(len(alphas)):
         if vs[l_idx] <= 0.0:
             exact_nkls.append(0.0)
             continue
-        ur_l = ur_final + lam_hat * (_sparse_ut_matvec(U, alphas[l_idx], mus[l_idx]))
+        ur_l = ur_final + lam_hat * ubs[l_idx]
         r_l = (r_final + _sparse_reff_matvec(spec, alphas[l_idx], mus[l_idx], lam_clean, lam_hat, lam_hat_tail, is_mod)) if (use_r_vec and r_final is not None) else None
         c_l = compute_c(r_l, ur_l)
         exact_nkls.append(ser_neg_kl(alphas[l_idx], mus[l_idx], mu2s[l_idx], c_l, lbfs[l_idx], vs[l_idx]))
@@ -1250,7 +1423,8 @@ def _solve_single_locus(
     device: str | None = None,
     backend: str | None = None,
     n_threads: int | None = None,
-) -> FineMapResult:
+    _return_clean_init: bool = False,
+) -> Any:
     """Core single-locus dynamic spectral-tempered SuSiE-inf solver."""
     device, be, nt = validate_runtime_args(device, backend, n_threads)
     use_native = (be != "numpy")
@@ -1258,7 +1432,7 @@ def _solve_single_locus(
     z, R_raw = validate_z_R(z_in, R_in)
     p = z.shape[0]
     use_native_ser = (be == "cpp") or (use_native and nt >= 4 and p >= _SER_NATIVE_MIN_P)
-    spec = prepare_spectral_ld(R_raw, device=device)
+    spec = prepare_spectral_ld(R_raw, device=device, n_threads=nt)
     U, U2, lam = spec.U, spec.U2, spec.lam
 
     if log_pi is None:
@@ -1281,7 +1455,7 @@ def _solve_single_locus(
                 qa = sigmoid(lbf_m - log_prior_odds)
                 pip = np.array([qa * al[0]], dtype=np.float64)
                 css = _extract_credible_sets(spec, [al], [lbf_m], [v1], [qa], coverage, log_prior_odds)
-                return FineMapResult(
+                res_1 = FineMapResult(
                     pip=pip, alpha=al[None, :], mu=mu[None, :], mu2=mu2[None, :],
                     lbf=np.array([lbf_m]), lbf_variable=lbf_v[None, :], credible_sets=css,
                     prior_weights=prior_weights, beta_mean=al * mu * qa,
@@ -1290,7 +1464,8 @@ def _solve_single_locus(
                     elbo=float(lbf_m), converged=True, n_iter=1,
                     diagnostics={"m_eff": 1.0, "n_active": 1, "lam_min_raw": spec.lam_min_raw},
                 )
-        return FineMapResult(
+                return (res_1, None) if _return_clean_init else res_1
+        res_0 = FineMapResult(
             pip=np.zeros(p, dtype=np.float64),
             alpha=np.zeros((0, p), dtype=np.float64), mu=np.zeros((0, p), dtype=np.float64),
             mu2=np.zeros((0, p), dtype=np.float64), lbf=np.zeros(0, dtype=np.float64),
@@ -1301,9 +1476,13 @@ def _solve_single_locus(
             elbo=0.0, converged=True, n_iter=1,
             diagnostics={"m_eff": spec.m_eff, "n_active": 0, "lam_min_raw": spec.lam_min_raw},
         )
+        return (res_0, None) if _return_clean_init else res_0
 
     uz_raw = U.T @ z
-    z_eff, flip_prob, outlier_prob, s_rob, s2_rob, log_bf_rep = _clean_z_bayesian(spec, z, uz_raw, use_native=use_native, n_threads=nt)
+    clean_init_box: list[tuple[float, float]] | None = [] if _return_clean_init else None
+    z_eff, flip_prob, outlier_prob, s_rob, s2_rob, log_bf_rep = _clean_z_bayesian(
+        spec, z, uz_raw, use_native=use_native, n_threads=nt, _out_init=clean_init_box
+    )
     uz = U.T @ z_eff
 
     # Common active eigen-subspace for exact ELBO comparability across refinement starts
@@ -1387,7 +1566,7 @@ def _solve_single_locus(
         best = best_round
         n_refines += 1
         # Warm-start polish of (sigma2, s_mis, tau2) and existing IBSS components on improved support
-        tol_lc = max(1e-6 * max(1e-12, float(np.max(lam)) if lam.size > 0 else float(spec.lam_tail)), 4.0 * max(0.0, -spec.lam_min_raw))
+        tol_lc = max(1e-6 * max(1e-12, float(np.max(lam)) if lam.size > 0 else float(spec.lam_tail)), max(0.0, -spec.lam_min_raw))
         lc_p = np.where((lam > tol_lc) | spec.is_isolated, lam, 0.0)
         ml2_p = (float(np.sum(lc_p * lc_p)) + float(spec.n_null_implicit) * (spec.lam_tail * spec.lam_tail)) / float(max(1, spec.p))
         mg_p = (float(np.sum(lc_p / (1.0 + lc_p))) + float(spec.n_null_implicit) * (spec.lam_tail / (1.0 + spec.lam_tail))) / float(max(1, spec.p))
@@ -1502,7 +1681,7 @@ def _solve_single_locus(
         diag["sparse_rank_stop_reason"] = str(spec.rank_stop_reason)
         if spec.rank_memory_capped:
             diag["sparse_rank_memory_capped"] = True
-    return FineMapResult(
+    res_out = FineMapResult(
         pip=pip,
         alpha=alpha_arr,
         mu=mu_arr,
@@ -1522,6 +1701,7 @@ def _solve_single_locus(
         n_iter=int(total_iter),
         diagnostics=diag,
     )
+    return (res_out, (uz_raw, clean_init_box[0][0], clean_init_box[0][1])) if (_return_clean_init and clean_init_box) else res_out
 
 
 def _fit_ard_logistic_weights(
@@ -1663,10 +1843,12 @@ def finemap(
         if not np.all(np.isfinite(A)):
             raise ValueError("annotations contain non-finite values")
         if A.shape[1] > 0:
+            _, R_val = validate_z_R(z, R)
+            spec_ann = prepare_spectral_ld(R_val, device=device, n_threads=n_threads)
             # 2 EM iterations of single-locus ARD empirical Bayes
             for _ in range(2):
                 _, _, lps = _fit_ard_logistic_weights([A], [res.pip])
-                res = _solve_single_locus(z, R, log_pi=lps[0], coverage=float(coverage), n=n, device=device, backend=backend, n_threads=n_threads)
+                res = _solve_single_locus(z, spec_ann, log_pi=lps[0], coverage=float(coverage), n=n, device=device, backend=backend, n_threads=n_threads)
     return res
 
 

@@ -1,4 +1,4 @@
-# APSIDAL v0.5.0 — C3 Constant-Cliff Audit (`2,141 -> 2,233` literals; `9` open rows + `3` accepted declared priors)
+# APSIDAL v0.6.0 — C3 Constant-Cliff Audit (`2,233 -> 2,562` literals; `7` open rows + `3` accepted declared priors)
 
 > **Current `v0.5.0` state:** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
 
@@ -215,3 +215,47 @@ All three disjoint 1,073-case 1000 Genomes GRCh38 suites (`dev_odd`, `blind_even
 | `_finemap.py:297` | `s2_floor` | `0.001` | `DERIVED` | Pre-existing `1/(1 - s)` denominator guard (`1e-3`). | **EXEMPT / ACCEPTED** |
 | `_finemap.py:477` | `pi_m` bounds | `0.002` | `HARMLESS_FLAT` | Reuses existing `pi_o = 0.002` floor and `0.5` majority cap (`0.25/0.5/0.75` and `0.001/0.002/0.004` identical). | **EXEMPT / ACCEPTED** |
 | `_link.py:163,226` | probability clip | `0.999999` | `DERIVED` | IEEE-754 probability clip preventing `-log1p(-1.0) = +inf`. | **EXEMPT / ACCEPTED** |
+
+
+---
+
+## v0.6.0 Update (2026-12-21) — `7` Open Cliffs (`2` Closed, `1` Narrowed vs `v0.5.0`; `+3` Accepted Declared Priors)
+
+AST scan of `src/apsidal/*.py`: `2,562` numeric literals (`2,233 -> 2,562`, `+329` from CheFSI sparse eigensolver, closed-form `_llr_sigma_unif`, Row `#3` nested LR hierarchy, in-place `_ser_step`, and native C++20 dispatch).
+
+### Eliminated or Narrowed in `v0.6.0` (`9 -> 7` open rows)
+| Prior Row (`v0.5.0`) | Symbol / Value | Disposition & Verified Evidence in `v0.6.0` |
+|---|---|---|
+| Row `#2` (`_coloc.py:689-690`) | `coloc_batch` `v_alt` clip `[16.0, 1e4]` | **ELIMINATED (`_coloc.py:737-738`).** Replaced hard clip with exact log-space conjugate shrinkage (`1` pseudo-obs at declared prior `64.0`): `exp((log(64) + n * log(med)) / (1 + n))`. `0` new constants; `100%` identical AUROC/TPR/FPR across 4 splits; `S7e` EB shift `0.060..0.635 -> 0.060..0.636`. |
+| Row `#8` (`_spectral.py:1335`, `_finemap.py:1046,1390`, `_multi.py:356`, `_reference.py:100`) | Indefinite-LD floor multiplier `4.0` | **ELIMINATED (`_spectral.py:1582`, `_finemap.py:1211,1569`, `_multi.py:356`, `_reference.py:100`).** Replaced `4.0 * max(0, -lam_min_raw)` with exact Weyl perturbation bound `1.0 * max(0, -lam_min_raw)`. Bit-identical on all PSD LD; on 300 real-1000G indefinite-LD signals & 300 nulls (`lam_min = -0.02..-0.50`), lifts TP `280 -> 281/300` and cuts null FPs `2 -> 0/300`. |
+| Row `#3` (`_spectral.py:857,1139`) | `iso_mask` `1e-12` & flat-spectrum `C2c` identifiability cliff | **NARROWED (`_spectral.py:2313-2339`, `apsidal_core.cpp`).** Smooth zero-constant nested LR hierarchy (`-expm1(-0.5 * LR)`) eliminates the full-rank near-identity cliff across `eps in {0, 1e-13..3e-2}` (`C2c` Gate 10 `12/6 -> 12/12`; 2,592-signal near-identity sweep `725 -> 2,298 [88.7%], 0 FP`; `C2a k12_z6` `0.300 -> 0.417`; `max|dPIP| = 1.2e-9` across `eps = 0..1e-3`). When `ker(R)` carries nonzero energy (e.g. a duplicate pair `r >= 1 - 1e-5` on near-identity LD), the shrink returns early at `tol_null = 1e-5 * lam_max` (`_spectral.py:1582`), which remains tracked as **OPEN Row `#7`** below. |
+
+### Exact 7 Remaining Open `CLIFF/HEURISTIC` Rows (`v0.6.0`, plus `3` Accepted Declared Priors)
+| # | Location | Symbol / Value | Class & Status |
+|---|---|---|---|
+| 1 | `_coloc.py:68` | `p1 = clip(p * p1_per_snp, 1e-3, 0.25)` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**).** Unclipped `p = 50,000` Wallace odds `q = 5 > 1` breaches pure-null `PP.H3 + PP.H4` (`0.415..0.641`). |
+| 2 | `_finemap.py:905`, `_multi.py:168` | `min_purity = 0.5` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**).** Standard fine-mapping CS purity threshold (`|r| >= 0.5`). |
+| 3 | `_finemap.py:1449,1454`, `_multi.py:458` | `lbf_enter = 0.5` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**).** Exact Self-Liang 1-boundary-df AIC `E[chi2_1 / 2] = 0.5`. |
+| 4 | `_link.py:81-83,241` | `d0 = 10_000.0`, `decay = 0.75` (inner decay + outer `w0` tempering) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**).** Coupled `0.375/0.75/1.50` sweep: `45-GWAS 38/40/37`, `K562 with_chrom 0.517/0.519/0.500`, `OT L2G 0.692/0.721/0.715`; standalone outer `0.375/0.75/1.0/1.5`: `45-GWAS 40/45` all 4, `K562 all_genes 0.492/0.468/0.450/0.407`, `OT L2G 0.687/0.721/0.730/0.737`. |
+| 5 | `_link.py:86-87` | `log_coding = 3.5`, `log_exon = 1.2` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**).** Coding / exonic log-odds prior boosts in V2G linking. |
+| 6 | `_spectral.py:1162,1178,1183,1192,1221` | Sparse adaptive `k_init = 64`, `1.05` flat-spectrum ratio | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**).** Compute-vs-spectral-resolution stopping budget for large flat/banded sparse LD (`n_cpl > 2,828`). |
+| 7 | `_spectral.py:1582` | `tol_null = max(1e-5 * lam_max, max(0, -lam_min_raw))` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**).** Nullspace classification tolerance; gates whether `has_null` skips Row `#3`'s nested-LR shrink on near-identity LD with a collinear pair (`r >= 1 - 1e-5` -> `0/36` vs `r = 1 - 4e-5` -> `36/36`). |
+
+### Accepted Declared Priors (`3`, standalone `coloc()` only; learned by EM in `coloc_batch()`)
+| Location | Symbol / Value | Role |
+|---|---|---|
+| `_coloc.py:65,68,600` | `p1_per_snp = 1e-4` | Declared per-SNP marginal association prior |
+| `_coloc.py:66,73,601` | `p12_frac = 0.05` | Declared colocalization fraction `p4_base = p12_frac * p1` |
+| `_coloc.py:518-519,602-603,737-738` | `v_alt1 = v_alt2 = 64.0` | Declared alternative effect variance prior (conjugate-shrunk in `coloc_batch()`) |
+
+### New `v0.6.0` Constants & Numerical Guards (Verified Flat, Derived, or Infra)
+| File / Line | Symbol / Value | Class | Evidence / Role |
+|---|---|---|---|
+| `src/apsidal/_spectral.py:743,943` | `steps = 24` (`_lanczos_bounds`) | `HARMLESS_FLAT` | `0.5x/2x` sweep (`12 / 24 / 48`): `max|dPIP| <= 4e-12`. |
+| `src/apsidal/_spectral.py:946-947,985` | `cheb_log_cap = -0.25*log(eps)`, `deg_cap = 48` | `DERIVED` / `HARMLESS_FLAT` | Float64 conditioning cap (`T_deg <= eps^(-1/4)`); `deg_cap` `24 / 48 / 96` sweep: `max|dPIP| = 0.0`. |
+| `src/apsidal/_spectral.py:944,967-977,982-986` | `0.02`, `1e-3`, `1e-4`, `1e-6`, `0.05`, `1.0001` | `INFRA/TILE` | Chebyshev spectral-interval safety margins & degenerate-plateau Rayleigh edge probe; convergence criterion is exact Ritz residual `res <= tol` (`3.5e-9` at `p = 50,000`). |
+| `src/apsidal/_spectral.py:790-804` | Cholesky-QR guards (`diag > 1e-12`, fallback Gram-`eigh`) | `INFRA/TILE` | Exact orthonormalization fast-path with unconditional Gram-`eigh` fallback (`<= 6e-14` vs dense). |
+| `src/apsidal/_spectral.py:1202` | `6 * (k_cur + 64) >= n_cpl`, `32 * n_cpl^2 <= mem_budget` | `INFRA/TILE` | Sparse-to-dense direct-`eigh` switch when subspace cost exceeds full dense `eigh` within RAM budget (exact `0.0` PIP diff). |
+| `src/apsidal/_finemap.py:477,489,506` | `s1 > s0*(1+1e-4)`, `ad < 1e-12`, `t >= 30.0` (`_llr_sigma_unif`) | `DERIVED` | Exact analytical flat-SD marginalization via `scipy.special.exp1` with narrow-interval midpoint limit (`<= 7.2e-5`), zero-argument limit, and asymptotic large-`t` expansion (`<= 3.4e-6`; wide `t1 < 30`: `<= 2.6e-11` vs adaptive quadrature). |
+| `src/apsidal/_finemap.py:594-595,606-607` | `pi_f = 0.002`, `pi_o = 0.002`, `max(..., 1e-12)` (`_score_corruption_against`) | `HARMLESS_FLAT (EXEMPT)` | Pre-existing z-score flip/outlier prior floors (`0.002`) retained verbatim from `v0.5.0`; `1e-12` log-domain guard for exact prefilter bound `lp0 - log(2)`. |
+| `src/apsidal/csrc/apsidal_core.cpp:384` | `0.05` | `INFRA/TILE (EXEMPT)` | Pre-existing spectral damping step bound (`0.05`) ported verbatim from `_spectral.py` into fused `apsidal_fit_spectral_is_f64`. |

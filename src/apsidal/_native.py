@@ -11,6 +11,7 @@ import numpy as np
 _LIB: ctypes.CDLL | None = None
 _TRIED = False
 _F64_P = ctypes.POINTER(ctypes.c_double)
+_I32_P = ctypes.POINTER(ctypes.c_int32)
 _I64_P = ctypes.POINTER(ctypes.c_int64)
 
 
@@ -63,6 +64,35 @@ def _load_library() -> ctypes.CDLL | None:
         lib.apsidal_spectral_grid_f64.restype = None
         lib.apsidal_has_openmp.argtypes = []
         lib.apsidal_has_openmp.restype = ctypes.c_int32
+
+        if hasattr(lib, "apsidal_ser_step_f64"):
+            lib.apsidal_ser_step_f64.argtypes = [
+                _F64_P, _F64_P, _F64_P, ctypes.c_int32,
+                _F64_P, _F64_P,
+                _F64_P, _F64_P, _F64_P, _F64_P,
+                _F64_P, _F64_P, ctypes.c_int32,
+            ]
+            lib.apsidal_ser_step_f64.restype = None
+        if hasattr(lib, "apsidal_csr_cheb_step_f64"):
+            lib.apsidal_csr_cheb_step_f64.argtypes = [
+                _F64_P, _I32_P, _I32_P, ctypes.c_int32, ctypes.c_int32,
+                _F64_P, _F64_P,
+                ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                _F64_P, ctypes.c_int32,
+            ]
+            lib.apsidal_csr_cheb_step_f64.restype = None
+        if hasattr(lib, "apsidal_fit_spectral_is_f64"):
+            lib.apsidal_fit_spectral_is_f64.argtypes = [
+                _F64_P, _F64_P, _F64_P, _F64_P,
+                ctypes.c_int32, ctypes.c_int32,
+                ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                _F64_P,
+            ]
+            lib.apsidal_fit_spectral_is_f64.restype = ctypes.c_int32
+        if hasattr(lib, "apsidal_validate_dense_ld_f64"):
+            lib.apsidal_validate_dense_ld_f64.argtypes = [_F64_P, ctypes.c_int32]
+            lib.apsidal_validate_dense_ld_f64.restype = ctypes.c_int32
         _LIB = lib
     except OSError:
         _LIB = None
@@ -101,6 +131,134 @@ def ser_grid(
         ctypes.c_double(lp_norm), out.ctypes.data_as(_F64_P), ctypes.c_int32(max(1, int(n_threads))),
     )
     return out
+
+
+def ser_step(
+    a: np.ndarray,
+    c: np.ndarray,
+    log_pi: np.ndarray,
+    u25: np.ndarray,
+    u13: np.ndarray,
+    n_threads: int = 1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float] | None:
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "apsidal_ser_step_f64"):
+        return None
+    ac = a if (a.dtype == np.float64 and a.flags.c_contiguous) else _as_f64(a)
+    cc = c if (c.dtype == np.float64 and c.flags.c_contiguous) else _as_f64(c)
+    lpc = log_pi if (log_pi.dtype == np.float64 and log_pi.flags.c_contiguous) else _as_f64(log_pi)
+    p = ac.shape[0]
+    alpha = np.empty(p, dtype=np.float64)
+    mu = np.empty(p, dtype=np.float64)
+    mu2 = np.empty(p, dtype=np.float64)
+    lbf_var = np.empty(p, dtype=np.float64)
+    lbf_m = ctypes.c_double(0.0)
+    v_opt = ctypes.c_double(0.0)
+    lib.apsidal_ser_step_f64(
+        ac.ctypes.data_as(_F64_P),
+        cc.ctypes.data_as(_F64_P),
+        lpc.ctypes.data_as(_F64_P),
+        ctypes.c_int32(p),
+        u25.ctypes.data_as(_F64_P),
+        u13.ctypes.data_as(_F64_P),
+        alpha.ctypes.data_as(_F64_P),
+        mu.ctypes.data_as(_F64_P),
+        mu2.ctypes.data_as(_F64_P),
+        lbf_var.ctypes.data_as(_F64_P),
+        ctypes.byref(lbf_m),
+        ctypes.byref(v_opt),
+        ctypes.c_int32(max(1, int(n_threads))),
+    )
+    return alpha, mu, mu2, lbf_var, float(lbf_m.value), float(v_opt.value)
+
+
+def csr_cheb_step(
+    data: np.ndarray,
+    indices: np.ndarray,
+    indptr: np.ndarray,
+    T1: np.ndarray,
+    T0: np.ndarray | None,
+    alpha: float,
+    beta: float,
+    gamma: float,
+    out: np.ndarray,
+    n_threads: int = 1,
+) -> bool:
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "apsidal_csr_cheb_step_f64"):
+        return False
+    n_rows, n_cols = T1.shape
+    t1c = T1 if (T1.dtype == np.float64 and T1.flags.c_contiguous) else _as_f64(T1)
+    t0c = (T0 if (T0.dtype == np.float64 and T0.flags.c_contiguous) else _as_f64(T0)) if T0 is not None else t1c
+    lib.apsidal_csr_cheb_step_f64(
+        data.ctypes.data_as(_F64_P),
+        indices.ctypes.data_as(_I32_P),
+        indptr.ctypes.data_as(_I32_P),
+        ctypes.c_int32(n_rows),
+        ctypes.c_int32(n_cols),
+        t1c.ctypes.data_as(_F64_P),
+        t0c.ctypes.data_as(_F64_P),
+        ctypes.c_double(alpha),
+        ctypes.c_double(beta),
+        ctypes.c_double(gamma),
+        out.ctypes.data_as(_F64_P),
+        ctypes.c_int32(max(1, int(n_threads))),
+    )
+    return True
+
+
+def fit_spectral_is(
+    lp: np.ndarray,
+    qp: np.ndarray,
+    wnp: np.ndarray,
+    c3: np.ndarray,
+    has_null: bool,
+    w0_n: float,
+    q0_n: float,
+    w_tot: float,
+    K: float,
+    allow_tau: bool,
+    robust: bool,
+    allow_res: bool,
+    c3_is_vec: bool,
+) -> np.ndarray | None:
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "apsidal_fit_spectral_is_f64"):
+        return None
+    lpc = lp if (lp.dtype == np.float64 and lp.flags.c_contiguous) else _as_f64(lp)
+    qpc = qp if (qp.dtype == np.float64 and qp.flags.c_contiguous) else _as_f64(qp)
+    wnc = wnp if (wnp.dtype == np.float64 and wnp.flags.c_contiguous) else _as_f64(wnp)
+    c3c = c3 if (c3.dtype == np.float64 and c3.flags.c_contiguous) else _as_f64(c3)
+    out = np.empty(4 if allow_tau else 3, dtype=np.float64)
+    rc = int(lib.apsidal_fit_spectral_is_f64(
+        lpc.ctypes.data_as(_F64_P),
+        qpc.ctypes.data_as(_F64_P),
+        wnc.ctypes.data_as(_F64_P),
+        c3c.ctypes.data_as(_F64_P),
+        ctypes.c_int32(lpc.shape[0]),
+        ctypes.c_int32(1 if has_null else 0),
+        ctypes.c_double(w0_n),
+        ctypes.c_double(q0_n),
+        ctypes.c_double(w_tot),
+        ctypes.c_double(K),
+        ctypes.c_int32(1 if allow_tau else 0),
+        ctypes.c_int32(1 if robust else 0),
+        ctypes.c_int32(1 if allow_res else 0),
+        ctypes.c_int32(1 if c3_is_vec else 0),
+        out.ctypes.data_as(_F64_P),
+    ))
+    if rc != 0:
+        return None
+    return out
+
+
+def validate_dense_ld(R: np.ndarray) -> int | None:
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "apsidal_validate_dense_ld_f64"):
+        return None
+    if R.dtype != np.float64 or not R.flags.c_contiguous:
+        return None
+    return int(lib.apsidal_validate_dense_ld_f64(R.ctypes.data_as(_F64_P), ctypes.c_int32(R.shape[0])))
 
 
 def coloc_h3_rows(

@@ -353,7 +353,7 @@ def _solve_multi_core(
         R_full_list.append(R_sym)
         R_fin_list.append(fin_pair)
         specs.append(spec)
-        tol_m = max(1e-6 * max(1e-12, float(np.max(spec.lam))), 4.0 * max(0.0, -spec.lam_min_raw))
+        tol_m = max(1e-6 * max(1e-12, float(np.max(spec.lam))), max(0.0, -spec.lam_min_raw))
         lm_m = np.where((spec.lam > tol_m) | spec.is_isolated, spec.lam, 0.0)
         lam_iso_list.append(lm_m)
         miss = any_obs & (~mk)

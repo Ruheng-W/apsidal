@@ -2,16 +2,904 @@
 // Disjoint-slice parallelism guarantees bit-identical output across thread counts (1t == Nt).
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <vector>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
+namespace {
+
+inline double sigmoid_f64(double x) {
+    if (x >= 0.0) {
+        const double ex = std::exp(-x);
+        return 1.0 / (1.0 + ex);
+    }
+    const double ex = std::exp(x);
+    return ex / (1.0 + ex);
+}
+
+inline double ser_grid_eval_one(
+    const double* __restrict__ a,
+    const double* __restrict__ z2,
+    const double* __restrict__ lp,
+    int32_t m,
+    double v,
+    double lp_norm,
+    double* __restrict__ buf
+) {
+    double mx = -std::numeric_limits<double>::infinity();
+    for (int32_t j = 0; j < m; ++j) {
+        const double av = v * a[j];
+        const double lbf = 0.5 * (-std::log1p(av) + z2[j] * (av / (1.0 + av)));
+        const double val = lp[j] + lbf;
+        buf[j] = val;
+        if (val > mx) {
+            mx = val;
+        }
+    }
+    if (!std::isfinite(mx)) {
+        return mx;
+    }
+    double acc = 0.0;
+    for (int32_t j = 0; j < m; ++j) {
+        acc += std::exp(buf[j] - mx);
+    }
+    return (mx + std::log(acc)) - lp_norm;
+}
+
+bool solve_spd_small(
+    const double H[4][4],
+    const double g[4],
+    const int32_t free_idx[4],
+    int32_t k,
+    double out_s[4]
+) {
+    if (k == 1) {
+        const int i0 = free_idx[0];
+        const double h00 = H[i0][i0] + 1e-13;
+        if (h00 <= 0.0) return false;
+        out_s[0] = -g[i0] / h00;
+        return true;
+    }
+    if (k == 2) {
+        const int i0 = free_idx[0], i1 = free_idx[1];
+        const double a = H[i0][i0] + 1e-13;
+        const double b = H[i0][i1];
+        const double d = H[i1][i1] + 1e-13;
+        const double det = a * d - b * b;
+        if (a <= 0.0 || det <= 1e-24 * std::max(1.0, a * d)) return false;
+        const double inv_det = 1.0 / det;
+        const double g0 = -g[i0], g1 = -g[i1];
+        out_s[0] = (d * g0 - b * g1) * inv_det;
+        out_s[1] = (-b * g0 + a * g1) * inv_det;
+        return true;
+    }
+    if (k == 3) {
+        const int i0 = free_idx[0], i1 = free_idx[1], i2 = free_idx[2];
+        const double a00 = H[i0][i0] + 1e-13;
+        const double a01 = H[i0][i1];
+        const double a02 = H[i0][i2];
+        const double a11 = H[i1][i1] + 1e-13;
+        const double a12 = H[i1][i2];
+        const double a22 = H[i2][i2] + 1e-13;
+        if (a00 <= 0.0) return false;
+        const double l00 = std::sqrt(a00);
+        const double l10 = a01 / l00;
+        const double d1 = a11 - l10 * l10;
+        if (d1 <= 1e-24 * std::max(1.0, a11)) return false;
+        const double l11 = std::sqrt(d1);
+        const double l20 = a02 / l00;
+        const double l21 = (a12 - l20 * l10) / l11;
+        const double d2 = a22 - l20 * l20 - l21 * l21;
+        if (d2 <= 1e-24 * std::max(1.0, a22)) return false;
+        const double l22 = std::sqrt(d2);
+        const double y0 = -g[i0] / l00;
+        const double y1 = (-g[i1] - l10 * y0) / l11;
+        const double y2 = (-g[i2] - l20 * y0 - l21 * y1) / l22;
+        const double x2 = y2 / l22;
+        const double x1 = (y1 - l21 * x2) / l11;
+        const double x0 = (y0 - l10 * x1 - l20 * x2) / l00;
+        out_s[0] = x0; out_s[1] = x1; out_s[2] = x2;
+        return true;
+    }
+    const double a00 = H[0][0] + 1e-13;
+    const double a01 = H[0][1], a02 = H[0][2], a03 = H[0][3];
+    const double a11 = H[1][1] + 1e-13, a12 = H[1][2], a13 = H[1][3];
+    const double a22 = H[2][2] + 1e-13, a23 = H[2][3];
+    const double a33 = H[3][3] + 1e-13;
+    if (a00 <= 0.0) return false;
+    const double l00 = std::sqrt(a00);
+    const double l10 = a01 / l00;
+    const double d1 = a11 - l10 * l10;
+    if (d1 <= 1e-24 * std::max(1.0, a11)) return false;
+    const double l11 = std::sqrt(d1);
+    const double l20 = a02 / l00;
+    const double l21 = (a12 - l20 * l10) / l11;
+    const double d2 = a22 - l20 * l20 - l21 * l21;
+    if (d2 <= 1e-24 * std::max(1.0, a22)) return false;
+    const double l22 = std::sqrt(d2);
+    const double l30 = a03 / l00;
+    const double l31 = (a13 - l30 * l10) / l11;
+    const double l32 = (a23 - l30 * l20 - l31 * l21) / l22;
+    const double d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32;
+    if (d3 <= 1e-24 * std::max(1.0, a33)) return false;
+    const double l33 = std::sqrt(d3);
+    const double y0 = -g[0] / l00;
+    const double y1 = (-g[1] - l10 * y0) / l11;
+    const double y2 = (-g[2] - l20 * y0 - l21 * y1) / l22;
+    const double y3 = (-g[3] - l30 * y0 - l31 * y1 - l32 * y2) / l33;
+    const double x3 = y3 / l33;
+    const double x2 = (y2 - l32 * x3) / l22;
+    const double x1 = (y1 - l21 * x2 - l31 * x3) / l11;
+    const double x0 = (y0 - l10 * x1 - l20 * x2 - l30 * x3) / l00;
+    out_s[0] = x0; out_s[1] = x1; out_s[2] = x2; out_s[3] = x3;
+    return true;
+}
+
+struct SpectralISCtx {
+    const double* lp;
+    const double* qp;
+    const double* wnp;
+    const double* c3;
+    int32_t m;
+    bool has_null;
+    double w0_n;
+    double q0_n;
+    double K;
+    bool robust;
+    bool c3_is_vec;
+
+    inline double c3_at(int32_t k) const {
+        return c3_is_vec ? c3[k] : c3[0];
+    }
+
+    inline void cap(double a0, double& c_out, double& dc_out) const {
+        const double x = K * a0;
+        const double x2 = x * x;
+        const double inv1 = 1.0 / (1.0 + x2);
+        c_out = x2 * inv1;
+        dc_out = (2.0 * K * x) * (inv1 * inv1);
+    }
+
+    double ob3(double v0, double v1, double v2, bool use_tau) const {
+        double f0 = 0.0;
+        if (!robust) {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                double d = v0 + v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                f0 += wnp[k] * (std::log(d) + qp[k] / d);
+            }
+        } else {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                double d = v0 + v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double c3k = c3_at(k);
+                f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
+            }
+        }
+        if (has_null) {
+            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
+            f0 += w0_n * (std::log(d0) + q0_n / d0);
+        }
+        return f0;
+    }
+
+    void ev3(double v0, double v1, double v2, bool use_tau, bool use_fi,
+             double& f0_out, double g_out[4], double H_out[4][4]) const {
+        double f0 = 0.0;
+        double g0 = 0.0, g1 = 0.0, g2 = 0.0;
+        double h00 = 0.0, h01 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
+        if (!robust) {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                const double lk2 = lk * lk;
+                const double qk = qp[k];
+                const double wk = wnp[k];
+                double d = v0 + v1 * lk + (use_tau ? v2 * lk2 : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double inv = 1.0 / d;
+                const double inv2 = inv * inv;
+                f0 += wk * (std::log(d) + qk * inv);
+                const double gw = wk * (inv - qk * inv2);
+                const double hw = use_fi ? (wk * inv2) : (wk * (2.0 * qk * inv - 1.0) * inv2);
+                g0 += gw;
+                g1 += gw * lk;
+                h00 += hw;
+                h01 += hw * lk;
+                h11 += hw * lk2;
+                if (use_tau) {
+                    g2 += gw * lk2;
+                    h12 += hw * lk2 * lk;
+                    h22 += hw * lk2 * lk2;
+                }
+            }
+        } else {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                const double lk2 = lk * lk;
+                const double qk = qp[k];
+                const double wk = wnp[k];
+                const double c3k = c3_at(k);
+                double d = v0 + v1 * lk + (use_tau ? v2 * lk2 : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double inv = 1.0 / d;
+                const double inv2 = inv * inv;
+                const double qd = qk * inv;
+                const double inv_den = 1.0 / (c3k + qd);
+                f0 += wk * (std::log(d) + 4.0 * std::log1p(qd / c3k));
+                const double gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
+                double hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
+                if (use_fi && hw < 1e-14) hw = 1e-14;
+                g0 += gw;
+                g1 += gw * lk;
+                h00 += hw;
+                h01 += hw * lk;
+                h11 += hw * lk2;
+                if (use_tau) {
+                    g2 += gw * lk2;
+                    h12 += hw * lk2 * lk;
+                    h22 += hw * lk2 * lk2;
+                }
+            }
+        }
+        if (has_null) {
+            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
+            const double inv0 = 1.0 / d0;
+            const double inv02 = inv0 * inv0;
+            f0 += w0_n * (std::log(d0) + q0_n * inv0);
+            g0 += w0_n * (inv0 - q0_n * inv02);
+            h00 += use_fi ? (w0_n * inv02) : (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv02);
+        }
+        f0_out = f0;
+        g_out[0] = g0; g_out[1] = g1; g_out[2] = g2; g_out[3] = 0.0;
+        H_out[0][0] = h00; H_out[0][1] = h01; H_out[0][2] = h11; H_out[0][3] = 0.0;
+        H_out[1][0] = h01; H_out[1][1] = h11; H_out[1][2] = h12; H_out[1][3] = 0.0;
+        H_out[2][0] = h11; H_out[2][1] = h12; H_out[2][2] = h22; H_out[2][3] = 0.0;
+        H_out[3][0] = 0.0; H_out[3][1] = 0.0; H_out[3][2] = 0.0; H_out[3][3] = 0.0;
+    }
+
+    bool run_newton_3(double a0_in, double a1_in, double t2_in, bool use_tau,
+                      double out_x[3], double& out_f) const {
+        double a0 = std::max(a0_in, 0.0);
+        double a1 = std::max(a1_in, 1.0);
+        double t2 = use_tau ? std::max(t2_in, 0.0) : 0.0;
+        double f0 = ob3(a0, a1, t2, use_tau);
+        double g[4] = {0.0, 0.0, 0.0, 0.0};
+        double H[4][4];
+        int32_t free_idx[4];
+        int32_t nf = 0;
+
+        for (int iter = 0; iter < 25; ++iter) {
+            ev3(a0, a1, t2, use_tau, false, f0, g, H);
+            nf = 0;
+            if (a0 > 1e-13 || g[0] < 0.0) free_idx[nf++] = 0;
+            if (a1 > 1.0 + 1e-13 || g[1] < 0.0) free_idx[nf++] = 1;
+            if (use_tau && (t2 > 1e-13 || g[2] < 0.0)) free_idx[nf++] = 2;
+            double max_g = 0.0;
+            for (int32_t i = 0; i < nf; ++i) {
+                const double ag = std::abs(g[free_idx[i]]);
+                if (ag > max_g) max_g = ag;
+            }
+            if (nf == 0 || max_g < 1e-12) break;
+
+            double sf[4];
+            bool ok = solve_spd_small(H, g, free_idx, nf, sf);
+            if (ok) {
+                double dir = 0.0;
+                for (int32_t i = 0; i < nf; ++i) dir += g[free_idx[i]] * sf[i];
+                if (dir >= 0.0) ok = false;
+            }
+            if (!ok) {
+                double f_tmp, g_tmp[4], H_fi[4][4];
+                ev3(a0, a1, t2, use_tau, true, f_tmp, g_tmp, H_fi);
+                if (!solve_spd_small(H_fi, g, free_idx, nf, sf)) break;
+            }
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+            for (int32_t i = 0; i < nf; ++i) {
+                if (free_idx[i] == 0) s0 = sf[i];
+                else if (free_idx[i] == 1) s1 = sf[i];
+                else s2 = sf[i];
+            }
+            double alpha = 1.0;
+            bool accepted = false;
+            while (alpha > 1e-8) {
+                const double n0 = std::max(a0 + alpha * s0, 0.0);
+                const double n1 = std::max(a1 + alpha * s1, 1.0);
+                const double n2 = use_tau ? std::max(t2 + alpha * s2, 0.0) : 0.0;
+                const double fn = ob3(n0, n1, n2, use_tau);
+                const double step_m = std::max({std::abs(n0 - a0), std::abs(n1 - a1), std::abs(n2 - t2)});
+                if (fn <= f0 - 1e-15 || (fn <= f0 + 1e-14 * std::max(1.0, std::abs(f0)) && step_m < 1e-7)) {
+                    a0 = n0; a1 = n1; t2 = n2; f0 = fn;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if (!accepted) break;
+        }
+        double max_g = 0.0;
+        for (int32_t i = 0; i < nf; ++i) {
+            const double ag = std::abs(g[free_idx[i]]);
+            if (ag > max_g) max_g = ag;
+        }
+        out_x[0] = a0; out_x[1] = a1; out_x[2] = t2;
+        out_f = f0;
+        // Return false if L-BFGS-B fallback is needed in Python
+        return !(nf > 0 && max_g >= 1e-10);
+    }
+
+    bool solve_3_mode(bool use_tau, bool has_warm, const double warm3[3],
+                      double out_x[3], double& out_f) const {
+        if (has_warm) {
+            return run_newton_3(warm3[0], warm3[1], use_tau ? warm3[2] : 0.0, use_tau, out_x, out_f);
+        }
+        const double t0_init = has_null ? std::max(q0_n, 1e-6) : 1e-3;
+        double t0 = t0_init, t1 = 1.0, t2 = use_tau ? 1e-4 : 0.0;
+        for (int it = 0; it < 5; ++it) {
+            double num0 = 0.0, den0 = 0.0, num1 = 0.0, den1 = 0.0, num2 = 0.0, den2 = 0.0;
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                const double lk2 = lk * lk;
+                const double qk = qp[k];
+                const double wk = wnp[k];
+                double d = t0 + t1 * lk + (use_tau ? t2 * lk2 : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double inv = 1.0 / d;
+                const double inv2 = inv * inv;
+                const double wnum = robust ? (wk * qk * (4.0 / (c3_at(k) + qk * inv)) * inv2) : (wk * qk * inv2);
+                const double wden = wk * inv;
+                num0 += wnum; den0 += wden;
+                num1 += wnum * lk; den1 += wden * lk;
+                if (use_tau) {
+                    num2 += wnum * lk2; den2 += wden * lk2;
+                }
+            }
+            if (has_null) {
+                const double d0 = std::max(t0, 1e-12);
+                const double inv0 = 1.0 / d0;
+                num0 += w0_n * q0_n * inv0 * inv0;
+                den0 += w0_n * inv0;
+            }
+            t0 *= std::sqrt(std::max(num0, 0.0) / std::max(den0, 1e-18));
+            t1 *= std::sqrt(std::max(num1, 0.0) / std::max(den1, 1e-18));
+            if (t1 < 1.0) t1 = 1.0;
+            if (use_tau) {
+                t2 *= std::sqrt(std::max(num2, 0.0) / std::max(den2, 1e-18));
+            }
+        }
+        if (!run_newton_3(t0, t1, t2, use_tau, out_x, out_f)) return false;
+        if (use_tau) {
+            double num_m = 0.0, den_m = 0.0;
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                num_m += wnp[k] * std::max(qp[k] - lk, 0.0);
+                den_m += wnp[k] * lk * lk;
+            }
+            const double mom_t2 = num_m / std::max(1e-12, den_m);
+            const double t2_b = std::max(0.05, std::min(10.0, mom_t2));
+            double xb[3], fb;
+            if (!run_newton_3(t0_init, 1.0, t2_b, true, xb, fb)) return false;
+            if (fb < out_f) {
+                out_x[0] = xb[0]; out_x[1] = xb[1]; out_x[2] = xb[2];
+                out_f = fb;
+            }
+        }
+        return true;
+    }
+
+    double ob4(double v0, double v1, double v2, double v3, bool use_tau) const {
+        double c, dc;
+        cap(v0, c, dc);
+        const double v1c = v1 * c;
+        double f0 = 0.0;
+        if (!robust) {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                const double rb = lk / (1.0 + lk);
+                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk * lk : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                f0 += wnp[k] * (std::log(d) + qp[k] / d);
+            }
+        } else {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                const double rb = lk / (1.0 + lk);
+                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk * lk : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double c3k = c3_at(k);
+                f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
+            }
+        }
+        if (has_null) {
+            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
+            f0 += w0_n * (std::log(d0) + q0_n / d0);
+        }
+        return f0;
+    }
+
+    void ev4(double v0, double v1, double v2, double v3, bool use_tau, bool use_fi,
+             double& f0_out, double g_out[4], double H_out[4][4]) const {
+        double c, dc;
+        cap(v0, c, dc);
+        const double v1c = v1 * c;
+        const double v2v1dc = v2 * v1 * dc;
+        const double v2c = v2 * c;
+        double f0 = 0.0;
+        double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+        double h00 = 0.0, h01 = 0.0, h02 = 0.0, h03 = 0.0;
+        double h11 = 0.0, h12 = 0.0, h13 = 0.0;
+        double h22 = 0.0, h23 = 0.0, h33 = 0.0;
+        for (int32_t k = 0; k < m; ++k) {
+            const double lk = lp[k];
+            const double lk2 = lk * lk;
+            const double rb = lk / (1.0 + lk);
+            const double lg = lk + v1c * rb;
+            const double qk = qp[k];
+            const double wk = wnp[k];
+            double d = v0 + v2 * lg + (use_tau ? v3 * lk2 : 0.0);
+            if (d < 1e-12) d = 1e-12;
+            const double inv = 1.0 / d;
+            const double inv2 = inv * inv;
+            double gw, hw;
+            if (!robust) {
+                f0 += wk * (std::log(d) + qk * inv);
+                gw = wk * (inv - qk * inv2);
+                hw = use_fi ? (wk * inv2) : (wk * (2.0 * qk * inv - 1.0) * inv2);
+            } else {
+                const double c3k = c3_at(k);
+                const double qd = qk * inv;
+                const double inv_den = 1.0 / (c3k + qd);
+                f0 += wk * (std::log(d) + 4.0 * std::log1p(qd / c3k));
+                gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
+                hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
+                if (use_fi && hw < 1e-14) hw = 1e-14;
+            }
+            const double j0 = 1.0 + v2v1dc * rb;
+            const double j1 = v2c * rb;
+            const double j2 = lg;
+            g0 += gw * j0;
+            g1 += gw * j1;
+            g2 += gw * j2;
+            const double hw0 = hw * j0;
+            const double hw1 = hw * j1;
+            const double hw2 = hw * j2;
+            h00 += hw0 * j0;
+            h01 += hw0 * j1;
+            h02 += hw0 * j2;
+            h11 += hw1 * j1;
+            h12 += hw1 * j2;
+            h22 += hw2 * j2;
+            if (use_tau) {
+                g3 += gw * lk2;
+                h03 += hw0 * lk2;
+                h13 += hw1 * lk2;
+                h23 += hw2 * lk2;
+                h33 += hw * lk2 * lk2;
+            }
+        }
+        if (has_null) {
+            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
+            const double inv0 = 1.0 / d0;
+            const double inv02 = inv0 * inv0;
+            f0 += w0_n * (std::log(d0) + q0_n * inv0);
+            g0 += w0_n * (inv0 - q0_n * inv02);
+            h00 += use_fi ? (w0_n * inv02) : (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv02);
+        }
+        f0_out = f0;
+        g_out[0] = g0; g_out[1] = g1; g_out[2] = g2; g_out[3] = g3;
+        H_out[0][0] = h00; H_out[0][1] = h01; H_out[0][2] = h02; H_out[0][3] = h03;
+        H_out[1][0] = h01; H_out[1][1] = h11; H_out[1][2] = h12; H_out[1][3] = h13;
+        H_out[2][0] = h02; H_out[2][1] = h12; H_out[2][2] = h22; H_out[2][3] = h23;
+        H_out[3][0] = h03; H_out[3][1] = h13; H_out[3][2] = h23; H_out[3][3] = h33;
+    }
+
+    bool fit_4_mode(bool use_tau, bool has_warm, const double warm3[3],
+                    double out_th[4], double& out_f) const {
+        double x3[3], f3;
+        if (!solve_3_mode(use_tau, has_warm, warm3, x3, f3)) return false;
+        const double a0_3 = x3[0], a1_3 = x3[1], t2_3 = use_tau ? x3[2] : 0.0;
+        double c3_val, dc3_unused;
+        cap(a0_3, c3_val, dc3_unused);
+        if (c3_val <= 1e-6) {
+            out_th[0] = a0_3; out_th[1] = 0.0; out_th[2] = a1_3; out_th[3] = t2_3;
+            out_f = f3;
+            return true;
+        }
+        double dir_res = 0.0;
+        const double sc_res = a1_3 * c3_val;
+        for (int32_t k = 0; k < m; ++k) {
+            const double lk = lp[k];
+            const double qk = qp[k];
+            const double wk = wnp[k];
+            double d3 = a0_3 + a1_3 * lk + (use_tau ? t2_3 * lk * lk : 0.0);
+            if (d3 < 1e-12) d3 = 1e-12;
+            const double inv3 = 1.0 / d3;
+            double gw3;
+            if (!robust) {
+                gw3 = wk * (inv3 - qk * inv3 * inv3);
+            } else {
+                const double qd3 = qk * inv3;
+                gw3 = wk * inv3 * (1.0 - 4.0 * qd3 / (c3_at(k) + qd3));
+            }
+            dir_res += gw3 * (sc_res * (lk / (1.0 + lk)));
+        }
+        if (dir_res >= 0.0) {
+            out_th[0] = a0_3; out_th[1] = 0.0; out_th[2] = a1_3; out_th[3] = t2_3;
+            out_f = f3;
+            return true;
+        }
+
+        double v0 = std::max(a0_3, 0.0);
+        double v1 = 0.5;
+        double v2 = std::max(a1_3, 1.0);
+        double v3 = use_tau ? std::max(t2_3, 0.0) : 0.0;
+        double f0 = ob4(v0, v1, v2, v3, use_tau);
+        double g[4] = {0.0, 0.0, 0.0, 0.0};
+        double H[4][4];
+        int32_t free_idx[4];
+        int32_t nf = 0;
+
+        for (int iter = 0; iter < 30; ++iter) {
+            ev4(v0, v1, v2, v3, use_tau, false, f0, g, H);
+            nf = 0;
+            if (v0 > 1e-13 || g[0] < 0.0) free_idx[nf++] = 0;
+            if ((v1 > 1e-13 || g[1] < 0.0) && (v1 < 1.0 - 1e-13 || g[1] > 0.0)) free_idx[nf++] = 1;
+            if (v2 > 1.0 + 1e-13 || g[2] < 0.0) free_idx[nf++] = 2;
+            if (use_tau && (v3 > 1e-13 || g[3] < 0.0)) free_idx[nf++] = 3;
+            double max_g = 0.0;
+            for (int32_t i = 0; i < nf; ++i) {
+                const double ag = std::abs(g[free_idx[i]]);
+                if (ag > max_g) max_g = ag;
+            }
+            if (nf == 0 || max_g < 1e-12) break;
+
+            double sf[4];
+            bool ok = solve_spd_small(H, g, free_idx, nf, sf);
+            if (ok) {
+                double dir = 0.0;
+                for (int32_t i = 0; i < nf; ++i) dir += g[free_idx[i]] * sf[i];
+                if (dir >= 0.0) ok = false;
+            }
+            if (!ok) {
+                double f_tmp, g_tmp[4], H_fi[4][4];
+                ev4(v0, v1, v2, v3, use_tau, true, f_tmp, g_tmp, H_fi);
+                if (!solve_spd_small(H_fi, g, free_idx, nf, sf)) break;
+            }
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            for (int32_t i = 0; i < nf; ++i) {
+                if (free_idx[i] == 0) s0 = sf[i];
+                else if (free_idx[i] == 1) s1 = sf[i];
+                else if (free_idx[i] == 2) s2 = sf[i];
+                else s3 = sf[i];
+            }
+            double alpha = 1.0;
+            bool accepted = false;
+            while (alpha > 1e-8) {
+                const double n0 = std::max(v0 + alpha * s0, 0.0);
+                const double n1 = std::min(1.0, std::max(v1 + alpha * s1, 0.0));
+                const double n2 = std::max(v2 + alpha * s2, 1.0);
+                const double n3 = use_tau ? std::max(v3 + alpha * s3, 0.0) : 0.0;
+                const double fn = ob4(n0, n1, n2, n3, use_tau);
+                const double step_m = std::max({std::abs(n0 - v0), std::abs(n1 - v1), std::abs(n2 - v2), std::abs(n3 - v3)});
+                if (fn <= f0 - 1e-15 || (fn <= f0 + 1e-14 * std::max(1.0, std::abs(f0)) && step_m < 1e-7)) {
+                    v0 = n0; v1 = n1; v2 = n2; v3 = n3; f0 = fn;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if (!accepted) break;
+        }
+        double max_g = 0.0;
+        for (int32_t i = 0; i < nf; ++i) {
+            const double ag = std::abs(g[free_idx[i]]);
+            if (ag > max_g) max_g = ag;
+        }
+        if (nf > 0 && max_g >= 1e-10) return false;
+        if (f3 <= f0) {
+            out_th[0] = a0_3; out_th[1] = 0.0; out_th[2] = a1_3; out_th[3] = t2_3;
+            out_f = f3;
+            return true;
+        }
+        double c_f, dc_unused;
+        cap(v0, c_f, dc_unused);
+        out_th[0] = v0; out_th[1] = v1 * c_f * v2; out_th[2] = v2; out_th[3] = v3;
+        out_f = f0;
+        return true;
+    }
+
+    double ob_n0(double v1, double v2, bool use_tau) const {
+        double f0 = 0.0;
+        if (!robust) {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                double d = v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                f0 += wnp[k] * (std::log(d) + qp[k] / d);
+            }
+        } else {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                double d = v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double c3k = c3_at(k);
+                f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
+            }
+        }
+        return f0;
+    }
+
+    void ev_n0(double v1, double v2, bool use_tau, bool use_fi,
+               double& f0_out, double g_out[4], double H_out[4][4]) const {
+        double f0 = 0.0;
+        double g1 = 0.0, g2 = 0.0;
+        double h11 = 0.0, h12 = 0.0, h22 = 0.0;
+        if (!robust) {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                const double lk2 = lk * lk;
+                const double qk = qp[k];
+                const double wk = wnp[k];
+                double d = v1 * lk + (use_tau ? v2 * lk2 : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double inv = 1.0 / d;
+                const double inv2 = inv * inv;
+                f0 += wk * (std::log(d) + qk * inv);
+                const double gw = wk * (inv - qk * inv2);
+                const double hw = use_fi ? (wk * inv2) : (wk * (2.0 * qk * inv - 1.0) * inv2);
+                g1 += gw * lk;
+                h11 += hw * lk2;
+                if (use_tau) {
+                    g2 += gw * lk2;
+                    h12 += hw * lk2 * lk;
+                    h22 += hw * lk2 * lk2;
+                }
+            }
+        } else {
+            for (int32_t k = 0; k < m; ++k) {
+                const double lk = lp[k];
+                const double lk2 = lk * lk;
+                const double qk = qp[k];
+                const double wk = wnp[k];
+                const double c3k = c3_at(k);
+                double d = v1 * lk + (use_tau ? v2 * lk2 : 0.0);
+                if (d < 1e-12) d = 1e-12;
+                const double inv = 1.0 / d;
+                const double inv2 = inv * inv;
+                const double qd = qk * inv;
+                const double inv_den = 1.0 / (c3k + qd);
+                f0 += wk * (std::log(d) + 4.0 * std::log1p(qd / c3k));
+                const double gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
+                double hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
+                if (use_fi && hw < 1e-14) hw = 1e-14;
+                g1 += gw * lk;
+                h11 += hw * lk2;
+                if (use_tau) {
+                    g2 += gw * lk2;
+                    h12 += hw * lk2 * lk;
+                    h22 += hw * lk2 * lk2;
+                }
+            }
+        }
+        f0_out = f0;
+        g_out[0] = g1; g_out[1] = g2; g_out[2] = 0.0; g_out[3] = 0.0;
+        H_out[0][0] = h11; H_out[0][1] = h12; H_out[0][2] = 0.0; H_out[0][3] = 0.0;
+        H_out[1][0] = h12; H_out[1][1] = h22; H_out[1][2] = 0.0; H_out[1][3] = 0.0;
+        H_out[2][0] = 0.0; H_out[2][1] = 0.0; H_out[2][2] = 0.0; H_out[2][3] = 0.0;
+        H_out[3][0] = 0.0; H_out[3][1] = 0.0; H_out[3][2] = 0.0; H_out[3][3] = 0.0;
+    }
+
+    bool solve_no_a0(double a1_init, double t2_init, bool use_tau,
+                     double& a1_out, double& t2_out, double& f_out) const {
+        double a1 = std::max(a1_init, 1.0);
+        double t2 = use_tau ? std::max(t2_init, 0.0) : 0.0;
+        double f_cur = ob_n0(a1, t2, use_tau);
+        double g[4] = {0.0, 0.0, 0.0, 0.0};
+        double H[4][4];
+        int32_t free_idx[4];
+        int32_t nf = 0;
+
+        for (int iter = 0; iter < 25; ++iter) {
+            ev_n0(a1, t2, use_tau, false, f_cur, g, H);
+            nf = 0;
+            if (a1 > 1.0 + 1e-13 || g[0] < 0.0) free_idx[nf++] = 0;
+            if (use_tau && (t2 > 1e-13 || g[1] < 0.0)) free_idx[nf++] = 1;
+            double max_g = 0.0;
+            for (int32_t i = 0; i < nf; ++i) {
+                const double ag = std::abs(g[free_idx[i]]);
+                if (ag > max_g) max_g = ag;
+            }
+            if (nf == 0 || max_g < 1e-12) break;
+
+            double sf[4];
+            bool ok = solve_spd_small(H, g, free_idx, nf, sf);
+            if (ok) {
+                double dir = 0.0;
+                for (int32_t i = 0; i < nf; ++i) dir += g[free_idx[i]] * sf[i];
+                if (dir >= 0.0) ok = false;
+            }
+            if (!ok) {
+                double f_tmp, g_tmp[4], H_fi[4][4];
+                ev_n0(a1, t2, use_tau, true, f_tmp, g_tmp, H_fi);
+                if (!solve_spd_small(H_fi, g, free_idx, nf, sf)) break;
+            }
+            double s1 = 0.0, s2 = 0.0;
+            for (int32_t i = 0; i < nf; ++i) {
+                if (free_idx[i] == 0) s1 = sf[i];
+                else s2 = sf[i];
+            }
+            double alpha = 1.0;
+            bool accepted = false;
+            while (alpha > 1e-8) {
+                const double n1 = std::max(a1 + alpha * s1, 1.0);
+                const double n2 = use_tau ? std::max(t2 + alpha * s2, 0.0) : 0.0;
+                const double fn = ob_n0(n1, n2, use_tau);
+                const double step_m = std::max(std::abs(n1 - a1), std::abs(n2 - t2));
+                if (fn <= f_cur - 1e-15 || (fn <= f_cur + 1e-14 * std::max(1.0, std::abs(f_cur)) && step_m < 1e-7)) {
+                    a1 = n1; t2 = n2; f_cur = fn;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if (!accepted) break;
+        }
+        double max_g = 0.0;
+        for (int32_t i = 0; i < nf; ++i) {
+            const double ag = std::abs(g[free_idx[i]]);
+            if (ag > max_g) max_g = ag;
+        }
+        a1_out = a1;
+        t2_out = t2;
+        f_out = f_cur;
+        return !(nf > 0 && max_g >= 1e-10);
+    }
+
+    void solve_base_tau(double t2_init, double& t2_out, double& f_out) const {
+        double t2 = std::max(t2_init, 0.0);
+        auto ob0 = [&](double v2) -> double {
+            double f0 = 0.0;
+            if (!robust) {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double lk = lp[k];
+                    double d = lk + v2 * lk * lk;
+                    if (d < 1e-12) d = 1e-12;
+                    f0 += wnp[k] * (std::log(d) + qp[k] / d);
+                }
+            } else {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double lk = lp[k];
+                    double d = lk + v2 * lk * lk;
+                    if (d < 1e-12) d = 1e-12;
+                    const double c3k = c3_at(k);
+                    f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
+                }
+            }
+            return f0;
+        };
+
+        double f_cur = ob0(t2);
+        for (int iter = 0; iter < 25; ++iter) {
+            double g_s = 0.0;
+            double h_s = 0.0;
+            double h_fi = 0.0;
+            if (!robust) {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double lk = lp[k];
+                    const double lk2 = lk * lk;
+                    const double lk4 = lk2 * lk2;
+                    const double qk = qp[k];
+                    const double wk = wnp[k];
+                    double d = lk + t2 * lk2;
+                    if (d < 1e-12) d = 1e-12;
+                    const double inv = 1.0 / d;
+                    const double inv2 = inv * inv;
+                    const double gw = wk * (inv - qk * inv2);
+                    const double hw = wk * (2.0 * qk * inv - 1.0) * inv2;
+                    g_s += gw * lk2;
+                    h_s += hw * lk4;
+                    h_fi += (wk * inv2) * lk4;
+                }
+            } else {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double lk = lp[k];
+                    const double lk2 = lk * lk;
+                    const double lk4 = lk2 * lk2;
+                    const double qk = qp[k];
+                    const double wk = wnp[k];
+                    const double c3k = c3_at(k);
+                    double d = lk + t2 * lk2;
+                    if (d < 1e-12) d = 1e-12;
+                    const double inv = 1.0 / d;
+                    const double inv2 = inv * inv;
+                    const double qd = qk * inv;
+                    const double inv_den = 1.0 / (c3k + qd);
+                    const double gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
+                    const double hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
+                    g_s += gw * lk2;
+                    h_s += hw * lk4;
+                    h_fi += std::max(hw, 1e-14) * lk4;
+                }
+            }
+            if ((t2 <= 1e-13 && g_s >= 0.0) || std::abs(g_s) < 1e-12) break;
+            if (h_s <= 1e-14) h_s = h_fi;
+            if (h_s <= 1e-18) break;
+            const double step = -g_s / h_s;
+            double alpha = 1.0;
+            bool accepted = false;
+            while (alpha > 1e-8) {
+                const double n2 = std::max(t2 + alpha * step, 0.0);
+                const double fn = ob0(n2);
+                if (fn <= f_cur - 1e-15 || (fn <= f_cur + 1e-14 * std::max(1.0, std::abs(f_cur)) && std::abs(n2 - t2) < 1e-7)) {
+                    t2 = n2;
+                    f_cur = fn;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if (!accepted) break;
+        }
+        t2_out = t2;
+        f_out = f_cur;
+    }
+
+    bool apply_identifiability_shrink(double th[4], double f_full, double w_tot, bool use_tau) const {
+        if ((has_null && q0_n > 0.0) || m == 0) {
+            return true;
+        }
+        const double a0_f = th[0];
+        const double ar_f = th[1];
+        const double a1_f = th[2];
+        const double t2_f = use_tau ? th[3] : 0.0;
+        if (a0_f <= 0.0 && (!use_tau || a1_f <= 1.0)) {
+            return true;
+        }
+        double a1_1 = a1_f, t2_1 = t2_f, f1 = f_full;
+        double wa0 = 0.0;
+        if (a0_f > 0.0) {
+            if (!solve_no_a0(a1_f, t2_f + a0_f, use_tau, a1_1, t2_1, f1)) return false;
+            if (use_tau) {
+                double a1_1b, t2_1b, f1b;
+                if (!solve_no_a0(a1_f + a0_f, t2_f, true, a1_1b, t2_1b, f1b)) return false;
+                if (f1b < f1) {
+                    a1_1 = a1_1b; t2_1 = t2_1b; f1 = f1b;
+                }
+            }
+            const double lr_a0 = std::max(0.0, w_tot * (f1 - f_full));
+            wa0 = -std::expm1(-0.5 * lr_a0);
+        }
+        double a1_01 = a1_1;
+        double t2_01 = t2_1;
+        if (use_tau && a1_1 > 1.0) {
+            double t2_0, f0;
+            solve_base_tau(t2_1 + std::max(0.0, a1_1 - 1.0), t2_0, f0);
+            const double lr_a1 = std::max(0.0, w_tot * (f0 - f1));
+            const double wa1 = -std::expm1(-0.5 * lr_a1);
+            a1_01 = (1.0 - wa1) * 1.0 + wa1 * a1_1;
+            t2_01 = (1.0 - wa1) * t2_0 + wa1 * t2_1;
+        }
+        th[0] = wa0 * a0_f;
+        th[1] = wa0 * ar_f;
+        th[2] = (1.0 - wa0) * a1_01 + wa0 * a1_f;
+        if (use_tau) {
+            th[3] = (1.0 - wa0) * t2_01 + wa0 * t2_f;
+        }
+        return true;
+    }
+};
+
+}  // namespace
+
 extern "C" {
 
 // Exact vectorized SER marginal log-BF objective across a prior-variance grid v_grid[0..G-1].
-// Parallelized strictly over disjoint grid indices g in [0, G).
+// Parallelized strictly over disjoint grid indices g in [0, G). Single log1p pass per (g, j).
 void apsidal_ser_grid_f64(
     const double* a,
     const double* z2,
@@ -28,33 +916,390 @@ void apsidal_ser_grid_f64(
     }
 #ifdef _OPENMP
     const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && G >= 4)
+    #pragma omp parallel num_threads(nt) if(nt > 1 && G >= 4)
 #else
     (void)n_threads;
 #endif
-    for (int32_t g = 0; g < G; ++g) {
-        const double v = v_grid[g];
+    {
+        double stack_buf[2048];
+        std::vector<double> heap_buf;
+        double* buf = stack_buf;
+        if (m > 2048) {
+            heap_buf.resize(static_cast<std::size_t>(m));
+            buf = heap_buf.data();
+        }
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int32_t g = 0; g < G; ++g) {
+            out_obj[g] = ser_grid_eval_one(a, z2, lp, m, v_grid[g], lp_norm, buf);
+        }
+    }
+}
+
+// Fused exact empirical-Bayes single-effect regression (coarse 25 + fine 13 log-grid + posterior).
+// Disjoint OpenMP over grid indices guarantees bit-identity across 1t == Nt.
+void apsidal_ser_step_f64(
+    const double* __restrict__ a,
+    const double* __restrict__ c,
+    const double* __restrict__ log_pi,
+    int32_t p,
+    const double* __restrict__ u25,
+    const double* __restrict__ u13,
+    double* __restrict__ out_alpha,
+    double* __restrict__ out_mu,
+    double* __restrict__ out_mu2,
+    double* __restrict__ out_lbf_var,
+    double* __restrict__ out_lbf_model,
+    double* __restrict__ out_v_opt,
+    int32_t n_threads
+) {
+    if (p <= 0) {
+        *out_lbf_model = 0.0;
+        *out_v_opt = 0.0;
+        return;
+    }
+
+    auto fill_null = [&]() {
         double mx = -std::numeric_limits<double>::infinity();
-        for (int32_t j = 0; j < m; ++j) {
-            const double av = v * a[j];
-            const double lbf = 0.5 * (-std::log1p(av) + z2[j] * (av / (1.0 + av)));
-            const double val = lp[j] + lbf;
-            if (val > mx) {
-                mx = val;
-            }
+        for (int32_t j = 0; j < p; ++j) {
+            if (log_pi[j] > mx) mx = log_pi[j];
         }
         if (!std::isfinite(mx)) {
-            out_obj[g] = mx;
-            continue;
+            const double inv_p = 1.0 / static_cast<double>(p);
+            for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
+        } else {
+            double s = 0.0;
+            for (int32_t j = 0; j < p; ++j) {
+                const double ex = std::exp(log_pi[j] - mx);
+                out_alpha[j] = ex;
+                s += ex;
+            }
+            if (s <= 0.0 || !std::isfinite(s)) {
+                const double inv_p = 1.0 / static_cast<double>(p);
+                for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
+            } else {
+                const double inv_s = 1.0 / s;
+                for (int32_t j = 0; j < p; ++j) out_alpha[j] *= inv_s;
+            }
         }
-        double acc = 0.0;
-        for (int32_t j = 0; j < m; ++j) {
-            const double av = v * a[j];
-            const double lbf = 0.5 * (-std::log1p(av) + z2[j] * (av / (1.0 + av)));
-            acc += std::exp((lp[j] + lbf) - mx);
+        for (int32_t j = 0; j < p; ++j) {
+            out_mu[j] = 0.0;
+            out_mu2[j] = 0.0;
+            out_lbf_var[j] = 0.0;
         }
-        out_obj[g] = (mx + std::log(acc)) - lp_norm;
+        *out_lbf_model = 0.0;
+        *out_v_opt = 0.0;
+    };
+
+    // Stack-backed scratch for p <= 2048 (zero heap malloc on typical fine-mapping loci!)
+    double a_s[2048], z2_s[2048], lp_s[2048];
+    int32_t idx_s[2048];
+    std::vector<double> a_h, z2_h, lp_h;
+    std::vector<int32_t> idx_h;
+    double* a_pos = a_s;
+    double* z2_pos = z2_s;
+    double* lp_pos = lp_s;
+    int32_t* pos_idx = idx_s;
+    if (p > 2048) {
+        a_h.resize(static_cast<std::size_t>(p));
+        z2_h.resize(static_cast<std::size_t>(p));
+        lp_h.resize(static_cast<std::size_t>(p));
+        idx_h.resize(static_cast<std::size_t>(p));
+        a_pos = a_h.data();
+        z2_pos = z2_h.data();
+        lp_pos = lp_h.data();
+        pos_idx = idx_h.data();
     }
+
+    int32_t m = 0;
+    double v_max = 0.0;
+    double a_min_pos = std::numeric_limits<double>::infinity();
+    double lp_mx = -std::numeric_limits<double>::infinity();
+    for (int32_t j = 0; j < p; ++j) {
+        const double aj = a[j];
+        const double lpj = log_pi[j];
+        if (aj > 1e-12 && std::isfinite(lpj) && lpj > -1e9) {
+            const double cj = c[j];
+            const double z2j = (cj * cj) / aj;
+            const double vm = (z2j > 1.0) ? ((z2j - 1.0) / aj) : 0.0;
+            if (vm > v_max) v_max = vm;
+            if (aj < a_min_pos) a_min_pos = aj;
+            if (lpj > lp_mx) lp_mx = lpj;
+            a_pos[m] = aj;
+            z2_pos[m] = z2j;
+            lp_pos[m] = lpj;
+            pos_idx[m] = j;
+            ++m;
+        }
+    }
+    if (m == 0 || v_max <= 1e-12) {
+        fill_null();
+        return;
+    }
+
+    double lp_acc = 0.0;
+    for (int32_t j = 0; j < m; ++j) {
+        lp_acc += std::exp(lp_pos[j] - lp_mx);
+    }
+    const double lp_norm = lp_mx + std::log(lp_acc);
+
+    const double v_hi = std::max(v_max * 4.0, 1.0 / std::max(a_min_pos, 1e-6));
+    const double v_lo = std::max(1e-6, v_hi * 1e-8);
+    const double log_ratio = std::log(v_hi / v_lo);
+
+    double v_grid[25];
+    double obj_g[25];
+    for (int32_t g = 0; g < 25; ++g) {
+        v_grid[g] = v_lo * std::exp(u25[g] * log_ratio);
+    }
+
+    apsidal_ser_grid_f64(a_pos, z2_pos, lp_pos, m, v_grid, 25, lp_norm, obj_g, n_threads);
+
+    int32_t best_i = 0;
+    double best_obj = obj_g[0];
+    for (int32_t g = 1; g < 25; ++g) {
+        if (obj_g[g] > best_obj) {
+            best_obj = obj_g[g];
+            best_i = g;
+        }
+    }
+    double best_v = v_grid[best_i];
+
+    const int32_t lo_i = (best_i > 0) ? (best_i - 1) : 0;
+    const int32_t hi_i = (best_i < 24) ? (best_i + 1) : 24;
+    const double v_f0 = v_grid[lo_i];
+    const double f_ratio = std::max(v_grid[hi_i] / v_f0, 1.0);
+    const double log_fr = std::log(f_ratio);
+    double v_fine[13];
+    double obj_f[13];
+    for (int32_t g = 0; g < 13; ++g) {
+        v_fine[g] = v_f0 * std::exp(u13[g] * log_fr);
+    }
+
+    apsidal_ser_grid_f64(a_pos, z2_pos, lp_pos, m, v_fine, 13, lp_norm, obj_f, n_threads);
+
+    int32_t bf_i = 0;
+    double bf_obj = obj_f[0];
+    for (int32_t g = 1; g < 13; ++g) {
+        if (obj_f[g] > bf_obj) {
+            bf_obj = obj_f[g];
+            bf_i = g;
+        }
+    }
+    if (bf_obj > best_obj) {
+        best_obj = bf_obj;
+        best_v = v_fine[bf_i];
+    }
+
+    if (best_obj <= 1e-10 || best_v <= 0.0) {
+        fill_null();
+        return;
+    }
+
+    for (int32_t j = 0; j < p; ++j) {
+        out_lbf_var[j] = 0.0;
+        out_mu[j] = 0.0;
+        out_mu2[j] = 0.0;
+        out_alpha[j] = 0.0;
+    }
+
+    double logit_mx = -std::numeric_limits<double>::infinity();
+    for (int32_t t = 0; t < m; ++t) {
+        const int32_t j = pos_idx[t];
+        const double av = a_pos[t] * best_v;
+        const double inv1p = 1.0 / (1.0 + av);
+        const double lv = 0.5 * (-std::log1p(av) + z2_pos[t] * (av * inv1p));
+        const double pv = best_v * inv1p;
+        const double muj = pv * c[j];
+        out_lbf_var[j] = lv;
+        out_mu[j] = muj;
+        out_mu2[j] = muj * muj + pv;
+        const double lg = lp_pos[t] + lv;
+        z2_pos[t] = lg;  // reuse z2_pos buffer to hold logit for active indices
+        if (lg > logit_mx) logit_mx = lg;
+    }
+
+    if (!std::isfinite(logit_mx)) {
+        const double inv_p = 1.0 / static_cast<double>(p);
+        for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
+        *out_lbf_model = logit_mx - lp_norm;
+        *out_v_opt = best_v;
+        return;
+    }
+
+    double sum_ex = 0.0;
+    for (int32_t t = 0; t < m; ++t) {
+        const double ex = std::exp(z2_pos[t] - logit_mx);
+        out_alpha[pos_idx[t]] = ex;
+        sum_ex += ex;
+    }
+    if (sum_ex <= 0.0 || !std::isfinite(sum_ex)) {
+        const double inv_p = 1.0 / static_cast<double>(p);
+        for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
+    } else {
+        const double inv_s = 1.0 / sum_ex;
+        for (int32_t t = 0; t < m; ++t) {
+            out_alpha[pos_idx[t]] *= inv_s;
+        }
+    }
+    *out_lbf_model = (logit_mx + std::log(sum_ex)) - lp_norm;
+    *out_v_opt = best_v;
+}
+
+// Fused CSR Chebyshev step:
+//   out[i, j] = alpha * sum_{k=indptr[i]}^{indptr[i+1]-1} data[k] * T1[indices[k], j]
+//               + beta * T1[i, j] + gamma * T0[i, j]
+// Disjoint-row OpenMP parallelism guarantees exact 1t == Nt bit-identity.
+void apsidal_csr_cheb_step_f64(
+    const double* __restrict__ data,
+    const int32_t* __restrict__ indices,
+    const int32_t* __restrict__ indptr,
+    int32_t n_rows,
+    int32_t n_cols,
+    const double* __restrict__ T1,
+    const double* __restrict__ T0,
+    double alpha,
+    double beta,
+    double gamma,
+    double* __restrict__ out,
+    int32_t n_threads
+) {
+    if (n_rows <= 0 || n_cols <= 0) {
+        return;
+    }
+    const std::size_t nc = static_cast<std::size_t>(n_cols);
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
+    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_rows >= 256)
+#else
+    (void)n_threads;
+#endif
+    for (int32_t i = 0; i < n_rows; ++i) {
+        const int32_t p0 = indptr[i];
+        const int32_t p1 = indptr[i + 1];
+        double* __restrict__ out_i = out + static_cast<std::size_t>(i) * nc;
+        for (std::size_t j = 0; j < nc; ++j) {
+            out_i[j] = 0.0;
+        }
+        for (int32_t k = p0; k < p1; ++k) {
+            const double val = data[k];
+            const double* __restrict__ src = T1 + static_cast<std::size_t>(indices[k]) * nc;
+            for (std::size_t j = 0; j < nc; ++j) {
+                out_i[j] += val * src[j];
+            }
+        }
+        if (gamma != 0.0) {
+            const double* __restrict__ t1_i = T1 + static_cast<std::size_t>(i) * nc;
+            const double* __restrict__ t0_i = T0 + static_cast<std::size_t>(i) * nc;
+            for (std::size_t j = 0; j < nc; ++j) {
+                out_i[j] = alpha * out_i[j] + beta * t1_i[j] + gamma * t0_i[j];
+            }
+        } else if (beta != 0.0) {
+            const double* __restrict__ t1_i = T1 + static_cast<std::size_t>(i) * nc;
+            for (std::size_t j = 0; j < nc; ++j) {
+                out_i[j] = alpha * out_i[j] + beta * t1_i[j];
+            }
+        } else if (alpha != 1.0) {
+            for (std::size_t j = 0; j < nc; ++j) {
+                out_i[j] *= alpha;
+            }
+        }
+    }
+}
+
+// Fused exact Itakura-Saito / Student-t3 spectral basis MLE (returns 0 on exact convergence,
+// 1 if Python L-BFGS-B fallback should be invoked).
+int32_t apsidal_fit_spectral_is_f64(
+    const double* __restrict__ lp,
+    const double* __restrict__ qp,
+    const double* __restrict__ wnp,
+    const double* __restrict__ c3,
+    int32_t m,
+    int32_t has_null_i,
+    double w0_n,
+    double q0_n,
+    double w_tot,
+    double K,
+    int32_t allow_tau_i,
+    int32_t robust_i,
+    int32_t allow_res_i,
+    int32_t c3_is_vec_i,
+    double* __restrict__ out_th
+) {
+    SpectralISCtx ctx{
+        lp, qp, wnp, c3, m,
+        has_null_i != 0, w0_n, q0_n, K,
+        robust_i != 0, c3_is_vec_i != 0
+    };
+    const bool allow_tau = (allow_tau_i != 0);
+    const bool allow_res = (allow_res_i != 0);
+    const bool robust = (robust_i != 0);
+    double dummy_w[3] = {0.0, 0.0, 0.0};
+
+    if (!allow_res) {
+        double x3[3], f3;
+        if (!ctx.solve_3_mode(allow_tau, false, dummy_w, x3, f3)) return 1;
+        double th[4] = {x3[0], 0.0, x3[1], allow_tau ? x3[2] : 0.0};
+        if (!ctx.apply_identifiability_shrink(th, f3, w_tot, allow_tau)) return 1;
+        out_th[0] = th[0];
+        out_th[1] = th[1];
+        out_th[2] = th[2];
+        if (allow_tau) out_th[3] = th[3];
+        return 0;
+    }
+    if (!allow_tau) {
+        double th[4], f0;
+        if (!ctx.fit_4_mode(false, false, dummy_w, th, f0)) return 1;
+        if (!ctx.apply_identifiability_shrink(th, f0, w_tot, false)) return 1;
+        out_th[0] = th[0]; out_th[1] = th[1]; out_th[2] = th[2];
+        return 0;
+    }
+    double th_tau[4], f_tau;
+    if (!ctx.fit_4_mode(true, false, dummy_w, th_tau, f_tau)) return 1;
+    if (!ctx.apply_identifiability_shrink(th_tau, f_tau, w_tot, true)) return 1;
+    if (robust || th_tau[3] <= 0.0) {
+        out_th[0] = th_tau[0]; out_th[1] = th_tau[1]; out_th[2] = th_tau[2]; out_th[3] = th_tau[3];
+        return 0;
+    }
+    double th_no[4], f_notau;
+    double warm[3] = {th_tau[0], th_tau[2], 0.0};
+    if (!ctx.fit_4_mode(false, true, warm, th_no, f_notau)) return 1;
+    const double lr_stat = std::max(0.0, w_tot * (f_notau - f_tau));
+    out_th[0] = th_tau[0];
+    out_th[1] = th_tau[1];
+    out_th[2] = th_tau[2];
+    out_th[3] = sigmoid_f64(lr_stat) * th_tau[3];
+    return 0;
+}
+
+// Single-pass zero-allocation dense LD validation.
+// Returns: 0 = ok, 1 = non-finite, 2 = asymmetric, 3 = non-unit diagonal, 4 = entry outside [-1, 1].
+int32_t apsidal_validate_dense_ld_f64(const double* __restrict__ R, int32_t p) {
+    if (p <= 0) return 0;
+    const std::size_t ps = static_cast<std::size_t>(p);
+    bool asym = false;
+    bool bad_diag = false;
+    bool bad_range = false;
+    for (int32_t i = 0; i < p; ++i) {
+        const double* row_i = R + static_cast<std::size_t>(i) * ps;
+        const double dii = row_i[i];
+        if (!std::isfinite(dii)) return 1;
+        if (std::abs(dii - 1.0) > 1e-3) bad_diag = true;
+        if (std::abs(dii) > 1.0 + 1e-3) bad_range = true;
+        for (int32_t j = i + 1; j < p; ++j) {
+            const double rij = row_i[j];
+            const double rji = R[static_cast<std::size_t>(j) * ps + static_cast<std::size_t>(i)];
+            if (!std::isfinite(rij) || !std::isfinite(rji)) return 1;
+            if (std::abs(rij - rji) > 1e-3) asym = true;
+            if (std::abs(rij) > 1.0 + 1e-3 || std::abs(rji) > 1.0 + 1e-3) bad_range = true;
+        }
+    }
+    // Preserve exact error precedence of validate_z_R: finite -> symmetric -> unit diag -> [-1, 1]
+    if (asym) return 2;
+    if (bad_diag) return 3;
+    if (bad_range) return 4;
+    return 0;
 }
 
 // Exact all-pairs (i != j) overlap-adjusted 2x2 bivariate H3 logsumexp, returning one
@@ -81,57 +1326,61 @@ void apsidal_coloc_h3_rows_f64(
     }
 #ifdef _OPENMP
     const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && k1 >= 16)
+    #pragma omp parallel num_threads(nt) if(nt > 1 && k1 >= 16)
 #else
     (void)n_threads;
 #endif
-    for (int32_t i = 0; i < k1; ++i) {
-        const double a_i = m11[i];
-        const double s1_i = s1[i];
-        const double s1_sq = s1_i * s1_i;
-        const double lp1_i = lp1[i];
-        const int64_t id_i = idx1[i];
-        const double* row_a12 = A12 + static_cast<std::size_t>(i) * static_cast<std::size_t>(k2);
+    {
+        double stack_buf[512];
+        std::vector<double> heap_buf;
+        double* buf = stack_buf;
+        if (k2 > 512) {
+            heap_buf.resize(static_cast<std::size_t>(k2));
+            buf = heap_buf.data();
+        }
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int32_t i = 0; i < k1; ++i) {
+            const double a_i = m11[i];
+            const double s1_i = s1[i];
+            const double s1_sq = s1_i * s1_i;
+            const double lp1_i = lp1[i];
+            const int64_t id_i = idx1[i];
+            const double* row_a12 = A12 + static_cast<std::size_t>(i) * static_cast<std::size_t>(k2);
 
-        double mx = -std::numeric_limits<double>::infinity();
-        for (int32_t j = 0; j < k2; ++j) {
-            if (id_i == idx2[j]) {
+            double mx = -std::numeric_limits<double>::infinity();
+            for (int32_t j = 0; j < k2; ++j) {
+                if (id_i == idx2[j]) {
+                    buf[j] = -std::numeric_limits<double>::infinity();
+                    continue;
+                }
+                const double b_j = m22[j];
+                const double m12 = row_a12[j] * sqrt_v12;
+                double det = a_i * b_j - m12 * m12;
+                if (det < 1e-12) {
+                    det = 1e-12;
+                }
+                const double s2_j = s2[j];
+                const double quad = (b_j * s1_sq + a_i * (s2_j * s2_j) - 2.0 * m12 * s1_i * s2_j) / det;
+                const double val = 0.5 * (-std::log(det) + quad) + lp1_i + lp2[j];
+                buf[j] = val;
+                if (val > mx) {
+                    mx = val;
+                }
+            }
+            if (!std::isfinite(mx)) {
+                out_row_lse[i] = mx;
                 continue;
             }
-            const double b_j = m22[j];
-            const double m12 = row_a12[j] * sqrt_v12;
-            double det = a_i * b_j - m12 * m12;
-            if (det < 1e-12) {
-                det = 1e-12;
+            double acc = 0.0;
+            for (int32_t j = 0; j < k2; ++j) {
+                if (id_i != idx2[j]) {
+                    acc += std::exp(buf[j] - mx);
+                }
             }
-            const double s2_j = s2[j];
-            const double quad = (b_j * s1_sq + a_i * (s2_j * s2_j) - 2.0 * m12 * s1_i * s2_j) / det;
-            const double val = 0.5 * (-std::log(det) + quad) + lp1_i + lp2[j];
-            if (val > mx) {
-                mx = val;
-            }
+            out_row_lse[i] = mx + std::log(acc);
         }
-        if (!std::isfinite(mx)) {
-            out_row_lse[i] = mx;
-            continue;
-        }
-        double acc = 0.0;
-        for (int32_t j = 0; j < k2; ++j) {
-            if (id_i == idx2[j]) {
-                continue;
-            }
-            const double b_j = m22[j];
-            const double m12 = row_a12[j] * sqrt_v12;
-            double det = a_i * b_j - m12 * m12;
-            if (det < 1e-12) {
-                det = 1e-12;
-            }
-            const double s2_j = s2[j];
-            const double quad = (b_j * s1_sq + a_i * (s2_j * s2_j) - 2.0 * m12 * s1_i * s2_j) / det;
-            const double val = 0.5 * (-std::log(det) + quad) + lp1_i + lp2[j];
-            acc += std::exp(val - mx);
-        }
-        out_row_lse[i] = mx + std::log(acc);
     }
 }
 
