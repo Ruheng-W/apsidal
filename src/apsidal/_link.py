@@ -65,18 +65,16 @@ def link_genes(
         raise ValueError(f"is_exon shape {exon_arr.shape} != ({p},)")
 
     # Variant-level evidence log-odds matrix E[g, j]
-    # 1. Distance-to-TSS power-law decay: P(g | j) proportional to (|d_gj| + d0)^(-1.5)
-    #    (standard ABC / PoPS / OpenTargets distance scaling, smooth and monotone)
+    # 1. Smooth TSS + gene-body power-law decay (3D Gaussian-polymer exponent 1.5,
+    #    chromatin contact scale d0 = 10 kb): geometric mean of (1 + d_tss/d0) and
+    #    (1 + d_body/d0), continuous across gene boundaries with no gene-length floor.
     d_tss = np.abs(pos[None, :] - g_tss[:, None])
     d_body = np.maximum(0.0, np.maximum(g_start[:, None] - pos[None, :], pos[None, :] - g_end[:, None]))
     in_body = d_body == 0.0
     d0 = 10_000.0
-    log_dist = -1.5 * np.log1p(d_tss / d0)
-    # Gene-body proximity boost (smoothly favors intron/exon host gene)
-    gene_len = np.maximum(g_end[:, None] - g_start[:, None], 1000.0)
-    log_body = np.where(in_body, np.log1p(np.sqrt(d0 / gene_len)), 0.0)
+    log_dist = -0.75 * (np.log1p(d_tss / d0) + np.log1p(d_body / d0))
 
-    # 2. Coding and exonic variant-in-gene-body evidence (strong empirical enrichment)
+    # 2. Coding and exonic variant-in-gene-body evidence (empirical biological priors)
     log_coding = np.where(in_body & coding_arr[None, :], 3.5, 0.0)
     log_exon = np.where(in_body & exon_arr[None, :] & (~coding_arr[None, :]), 1.2, 0.0)
 
@@ -138,8 +136,8 @@ def link_genes(
                 continue
             hit = (pos >= st) & (pos <= en)
             if np.any(hit):
-                # Continuous log-odds contribution proportional to p_link
-                log_intaglio[gi, hit] = np.maximum(log_intaglio[gi, hit], 2.5 * pl)
+                # Zero-tuning log(1 + odds) = -log(1 - p_link)
+                log_intaglio[gi, hit] = np.maximum(log_intaglio[gi, hit], -math.log1p(-pl))
 
     # 5. Gene-level regulatory network centrality (nomos GRNResult or DataFrame)
     log_grn = np.zeros(G, dtype=np.float64)
@@ -150,7 +148,7 @@ def link_genes(
             for gn, val in zip(nomos_grn.gene_names, g_strength):
                 gi = name_to_idx.get(str(gn))
                 if gi is not None and math.isfinite(float(val)):
-                    log_grn[gi] = max(log_grn[gi], 0.5 * float(np.clip(val, 0.0, 1.0)))
+                    log_grn[gi] = max(log_grn[gi], math.log1p(float(np.clip(val, 0.0, 1.0))))
         elif isinstance(nomos_grn, pd.DataFrame) and len(nomos_grn) > 0:
             gcol = "target" if "target" in nomos_grn.columns else ("gene_name" if "gene_name" in nomos_grn.columns else None)
             wcol = "weight" if "weight" in nomos_grn.columns else None
@@ -158,7 +156,7 @@ def link_genes(
                 for gn, val in zip(nomos_grn[gcol], nomos_grn[wcol]):
                     gi = name_to_idx.get(str(gn))
                     if gi is not None and math.isfinite(float(val)):
-                        log_grn[gi] = max(log_grn[gi], 0.5 * float(np.clip(abs(float(val)), 0.0, 1.0)))
+                        log_grn[gi] = max(log_grn[gi], math.log1p(float(np.clip(abs(float(val)), 0.0, 1.0))))
 
     # 6. Differential expression / lfsr support (Isocline IsoclineResult or DataFrame)
     log_de = np.zeros(G, dtype=np.float64)
@@ -172,14 +170,16 @@ def link_genes(
                     gi = name_to_idx.get(str(gn))
                     if gi is not None and math.isfinite(float(val)):
                         prob_de = float(np.clip(1.0 - float(val), 0.0, 1.0))
-                        log_de[gi] = max(log_de[gi], 0.6 * prob_de)
+                        log_de[gi] = max(log_de[gi], math.log1p(prob_de))
 
     # Combine per-variant gene posterior P(g | variant j is causal)
-    # Include an unmapped/distal background baseline so genes sum <= 1
-    log_eqtl_var = 2.0 * eqtl_gene_pp[:, None] + 3.0 * np.sqrt(np.clip(eqtl_snp_pp, 0.0, 1.0))
+    # Zero-tuning eQTL colocalization log(1 + odds) = -log(1 - pp_h4) - log(1 - snp_pp_h4)
+    log_eqtl_var = (
+        -np.log1p(-np.clip(eqtl_gene_pp[:, None], 0.0, 0.999999))  # C3_DERIVED: avoids -log(0) at p=1
+        - np.log1p(-np.clip(eqtl_snp_pp, 0.0, 0.999999))  # C3_DERIVED: avoids -log(0) at p=1
+    )
     logits_gj = (
         log_dist
-        + log_body
         + log_coding
         + log_exon
         + log_intaglio
@@ -187,10 +187,18 @@ def link_genes(
         + log_grn[:, None]
         + log_de[:, None]
     )
-    # Softmax over candidate genes for each variant j
-    mx = np.max(logits_gj, axis=0, keepdims=True)
-    ex = np.exp(logits_gj - mx)
-    p_g_given_j = ex / np.maximum(np.sum(ex, axis=0, keepdims=True), 1e-12)
+    # Include empirical-Bayes unmapped/non-regulatory background state g = 0
+    # with prior distance weight equal to the locus mean distance weight so
+    # sum_g P(g | j) < 1 and cross-element activity magnitude is preserved.
+    if p > 0:
+        w0 = np.mean(np.exp(log_dist), axis=0, keepdims=True)
+        log_w0 = np.log(np.maximum(w0, 1e-300))
+        mx = np.maximum(np.max(logits_gj, axis=0, keepdims=True), log_w0)
+        ex = np.exp(logits_gj - mx)
+        denom = np.sum(ex, axis=0, keepdims=True) + np.exp(log_w0 - mx)
+        p_g_given_j = ex / np.maximum(denom, 1e-12)
+    else:
+        p_g_given_j = np.zeros((G, 0), dtype=np.float64)
 
     # Per-CS attribution
     css = list(getattr(finemap_result, "credible_sets", []) or [])
@@ -224,8 +232,10 @@ def link_genes(
         # Also softly scale by probability of at least one causal variant in locus
         p_any = float(1.0 - np.prod(1.0 - pip))
         post_g = raw_g * p_any
+        log_ev_g = (logits_gj @ pip) / pip_sum
     else:
         post_g = np.zeros(G, dtype=np.float64)
+        log_ev_g = np.zeros(G, dtype=np.float64)
 
     # Normalize safely to guarantee sum <= 1.0
     tot = float(np.sum(post_g))
@@ -238,6 +248,7 @@ def link_genes(
             "gene_id": g_ids[g],
             "gene_name": g_names[g],
             "posterior": float(post_g[g]),
+            "log_evidence": float(log_ev_g[g]),
             "min_dist_tss": float(np.min(d_tss[g])) if p > 0 else 0.0,
             "max_eqtl_pp_h4": float(eqtl_gene_pp[g]),
             "has_coding_variant": bool(np.any(in_body[g] & coding_arr)),

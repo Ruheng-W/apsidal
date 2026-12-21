@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,49 @@ _EIGH_CACHE_BYTES = 0
 _EIGH_CACHE: OrderedDict[tuple[Any, ...], tuple[int, "SpectralLD"]] = OrderedDict()
 
 _DENSE_MAX_P = 32768
+_SPARSE_MEM_SHARE = 0.25                  # Max share of measured available RAM for sparse Block-Krylov workspace
+_SPARSE_DENSE_EIGH_MAX_BYTES = 64_000_000 # 64 MB dense eigh shortcut for scipy.sparse (exact algebraic equivalent)
+
+
+def _available_memory_bytes() -> int:
+    """Measure available RAM in bytes (Linux /proc/meminfo + cgroup + RLIMIT_AS, POSIX sysconf fallback)."""
+    avail: int | None = None
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except OSError:
+        pass
+    for max_p, cur_p in (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+    ):
+        try:
+            raw_max = open(max_p, "r", encoding="utf-8").read().strip()
+            if raw_max.isdigit():
+                lim = int(raw_max)
+                if 0 < lim < (1 << 60):
+                    cur = int(open(cur_p, "r", encoding="utf-8").read().strip())
+                    cg_avail = max(0, lim - cur)
+                    avail = cg_avail if avail is None else min(avail, cg_avail)
+                    break
+        except OSError:
+            continue
+    try:
+        import resource
+        soft_as, _ = resource.getrlimit(resource.RLIMIT_AS)
+        if 0 < soft_as < (1 << 60):
+            avail = soft_as if avail is None else min(avail, soft_as)
+    except (ImportError, OSError, ValueError, AttributeError):
+        pass
+    if avail is None:
+        try:
+            avail = int(os.sysconf("SC_AVPHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+        except (OSError, ValueError, AttributeError):
+            avail = 4 * 1024 * 1024 * 1024
+    return max(64 * 1024 * 1024, int(avail))
 
 
 class FactoredLD:
@@ -120,8 +164,10 @@ class SpectralLD:
     lam_tail: float = 0.0
     u2_row_sum: np.ndarray | None = None
     r2_diag: np.ndarray | None = None
-    ritz_residual: float = 0.0
     _ld_op: Any = None
+    ritz_residual: float = 0.0
+    rank_memory_capped: bool = False
+    rank_stop_reason: str = ""
 
     def __post_init__(self) -> None:
         if self.p == 0:
@@ -274,9 +320,8 @@ def validate_z_R(z: np.ndarray, R: Any) -> tuple[np.ndarray, Any]:
 
     if isinstance(R, SpectralLD):
         if R.p != p:
-            raise ValueError(f"SpectralLD p={R.p} != z length {p}")
+            raise ValueError(f'SpectralLD p={R.p} != z length {p}')
         return z_arr.copy(), R
-
     if isinstance(R, FactoredLD):
         if R.p != p:
             raise ValueError(f"FactoredLD must have p={p} columns, got {R.p}")
@@ -313,22 +358,14 @@ def validate_z_R(z: np.ndarray, R: Any) -> tuple[np.ndarray, Any]:
 
     # Check shape before converting/copying dense R so oversized views fail immediately with zero allocation
     r_shape = getattr(R, "shape", None)
-    if r_shape is not None:
-        if len(r_shape) != 2 or tuple(int(s) for s in r_shape) != (p, p):
-            raise ValueError(f"R must have shape ({p}, {p}), got {r_shape}")
-        if p >= _DENSE_MAX_P:
-            raise ValueError(
-                f"Dense p x p LD matrix with p={p} >= {_DENSE_MAX_P} is not supported "
-                f"(requires ~{8 * p * p / 1e9:.1f} GB). Pass a FactoredLD(X), scipy.sparse matrix, "
-                f"or scipy.sparse.linalg.LinearOperator instead."
-            )
-    elif p >= _DENSE_MAX_P:
+    if r_shape is not None and (len(r_shape) != 2 or tuple(int(s) for s in r_shape) != (p, p)):
+        raise ValueError(f"R must have shape ({p}, {p}), got {r_shape}")
+    if p >= _DENSE_MAX_P:
         raise ValueError(
             f"Dense p x p LD matrix with p={p} >= {_DENSE_MAX_P} is not supported "
             f"(requires ~{8 * p * p / 1e9:.1f} GB). Pass a FactoredLD(X), scipy.sparse matrix, "
             f"or scipy.sparse.linalg.LinearOperator instead."
         )
-
     R_arr = np.asarray(R, dtype=np.float64)
     if R_arr.ndim != 2 or R_arr.shape != (p, p):
         raise ValueError(f"R must have shape ({p}, {p}), got {R_arr.shape}")
@@ -445,8 +482,6 @@ def _cache_put(key: tuple[Any, ...], spec: SpectralLD) -> None:
     while len(_EIGH_CACHE) >= 2 and (_EIGH_CACHE_BYTES + nbytes) > _EIGH_CACHE_MAX_BYTES:
         _, (old_sz, _) = _EIGH_CACHE.popitem(last=False)
         _EIGH_CACHE_BYTES -= old_sz
-    # Always retain at least the 2 most recent entries so same-LD and two-LD coloc(R1, R2)
-    # on loci larger than 512 MiB (e.g. p = 5,000) do not self-evict and recompute eigh.
     _EIGH_CACHE[key] = (nbytes, spec)
     _EIGH_CACHE_BYTES += nbytes
 
@@ -478,7 +513,6 @@ def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD
             lam_tail=0.0,
             u2_row_sum=np.ones(1, dtype=np.float64),
             r2_diag=np.ones(1, dtype=np.float64),
-            ritz_residual=0.0,
             _ld_op=R,
         )
         _cache_put(key, spec)
@@ -581,7 +615,6 @@ def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD
         lam_tail=0.0,
         u2_row_sum=u2_row_sum,
         r2_diag=r2_diag,
-        ritz_residual=0.0,
         _ld_op=R,
     )
     _cache_put(key, spec)
@@ -600,7 +633,7 @@ def _orth_against_blocks(V: np.ndarray, Q_list: list[np.ndarray], tol_drop: floa
         for Q in Q_list:
             if Q.shape[1] > 0:
                 W -= Q @ (Q.T @ W)
-    # Gram-eigh in sigma^2; require sigma > tol_drop (so sigma^2 > tol_drop^2 = 1e-16 -> use 1e-12 >> eps)
+    # Gram-eigh in sigma^2; require sigma > tol_drop (so sigma^2 > tol_drop^2 = 1e-16 -> use 1e-6 -> 1e-12 >> eps)
     G = W.T @ W
     G = 0.5 * (G + G.T)
     gv, gu = eigh(G, check_finite=False)
@@ -627,6 +660,25 @@ def _orth_against_blocks(V: np.ndarray, Q_list: list[np.ndarray], tol_drop: floa
     r_ok = np.abs(np.diag(r_mat)) > 0.5
     return Q_new[:, r_ok]
 
+def _trim_exact_top(
+    ev_all: np.ndarray,
+    U_all: np.ndarray,
+    k_take: int,
+    n_dim: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slice top-k_take eigenpairs from an ascending full/partial eigensystem, trimming split tie groups."""
+    if k_take <= 0 or ev_all.size == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros((U_all.shape[0], 0), dtype=np.float64)
+    ev_k = ev_all[-k_take:]
+    U_k = U_all[:, -k_take:]
+    scale = max(1.0, float(np.max(np.abs(ev_k))))
+    if ev_all.size > k_take and k_take < n_dim:
+        cut_val = float(ev_all[-(k_take + 1)])
+        if abs(float(ev_k[0]) - cut_val) <= 1e-6 * scale:
+            keep = ev_k > cut_val + 1e-6 * scale
+            return ev_k[keep], U_k[:, keep]
+    return ev_k, U_k
+
 
 def _subspace_eigh(
     op: Any,
@@ -635,7 +687,10 @@ def _subspace_eigh(
     oversample: int = 64,
     max_iter: int = 200,
     tol: float = 1e-8,
-) -> tuple[np.ndarray, np.ndarray, float]:
+    Q_warm: np.ndarray | None = None,
+    Y_warm: np.ndarray | None = None,
+    return_basis: bool = False,
+) -> tuple[Any, ...]:
     """Deterministic thick-restart depth-3 Block-Krylov eigensolver (DCT-IV start, zero RNG).
 
     Handles repeated eigenvalues cleanly via full block Krylov expansion with rank-filtered
@@ -644,30 +699,50 @@ def _subspace_eigh(
     allele-flip-, and thread-invariant).
     """
     l_dim = min(n_dim, k + oversample)
-    ii = (np.arange(n_dim, dtype=np.float64) + 0.5)[:, None]
-    jj = (np.arange(l_dim, dtype=np.float64) + 0.5)[None, :]
-    Q0 = np.cos((np.pi / float(n_dim)) * (ii * jj))
-    Q0, _ = np.linalg.qr(Q0, mode="reduced")
+    mm = (lambda M: np.asarray(op.matmat(M), dtype=np.float64)) if isinstance(op, LinearOperator) else (lambda M: np.asarray(op @ M, dtype=np.float64))
+    if Q_warm is not None and Q_warm.shape[1] > 0 and l_dim < n_dim:
+        m_w = min(Q_warm.shape[1], l_dim)
+        Q_w = Q_warm[:, -m_w:]
+        need = l_dim - m_w
+        if need > 0:
+            ii = (np.arange(n_dim, dtype=np.float64) + 0.5)[:, None]
+            jj = (np.arange(m_w, m_w + need + 16, dtype=np.float64) + 0.5)[None, :]
+            Q_add = np.cos((np.pi / float(n_dim)) * (ii * jj))
+            Q_add = _orth_against_blocks(Q_add, [Q_w])
+            if Q_add.shape[1] > need:
+                Q_add = Q_add[:, :need]
+            Q0 = np.hstack((Q_w, Q_add))
+            Y_add = mm(Q_add)
+            Y0 = np.hstack((Y_warm[:, -m_w:], Y_add)) if Y_warm is not None else mm(Q0)
+        else:
+            Q0 = Q_w
+            Y0 = Y_warm[:, -m_w:] if Y_warm is not None else mm(Q0)
+    else:
+        ii = (np.arange(n_dim, dtype=np.float64) + 0.5)[:, None]
+        jj = (np.arange(l_dim, dtype=np.float64) + 0.5)[None, :]
+        Q0 = np.cos((np.pi / float(n_dim)) * (ii * jj))
+        Q0, _ = np.linalg.qr(Q0, mode="reduced")
+        Y0 = mm(Q0)
     k_take = min(k, Q0.shape[1])
     if k_take == 0:
-        return np.zeros(0, dtype=np.float64), np.zeros((n_dim, 0), dtype=np.float64), 0.0
-    mm = (lambda M: np.asarray(op.matmat(M), dtype=np.float64)) if isinstance(op, LinearOperator) else (lambda M: np.asarray(op @ M, dtype=np.float64))
+        z_ev = np.zeros(0, dtype=np.float64)
+        z_u = np.zeros((n_dim, 0), dtype=np.float64)
+        return (z_ev, z_u, 0.0, Q0, Y0) if return_basis else (z_ev, z_u, 0.0)
 
-    Y0 = mm(Q0)
     B0 = Q0.T @ Y0
     B0 = 0.5 * (B0 + B0.T)
     ev, ec = eigh(B0, check_finite=False)
     Q0 = Q0 @ ec
     Y0 = Y0 @ ec
-    if l_dim == n_dim:
+    if Q0.shape[1] == n_dim:
         ev_k = ev[-k_take:]
         U_k = Q0[:, -k_take:]
         RU_k = Y0[:, -k_take:]
         scale = max(1.0, float(np.max(np.abs(ev_k))))
         res = float(np.max(np.linalg.norm(RU_k - U_k * ev_k[None, :], axis=0))) / scale
-        return ev_k, U_k, res
+        return (ev_k, U_k, res, Q0, Y0) if return_basis else (ev_k, U_k, res)
 
-    def _trim_ties(ev_all: np.ndarray, Q_all: np.ndarray, Y_all: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    def _trim_ties(ev_all: np.ndarray, Q_all: np.ndarray, Y_all: np.ndarray) -> tuple[Any, ...]:
         ev_k = ev_all[-k_take:]
         U_k = Q_all[:, -k_take:]
         RU_k = Y_all[:, -k_take:]
@@ -680,10 +755,10 @@ def _subspace_eigh(
                 U_k = U_k[:, keep]
                 RU_k = RU_k[:, keep]
         if ev_k.size == 0:
-            return ev_k, U_k, 0.0
+            return (ev_k, U_k, 0.0, Q_all, Y_all) if return_basis else (ev_k, U_k, 0.0)
         scale_out = max(1.0, float(np.max(np.abs(ev_k))))
         res_out = float(np.max(np.linalg.norm(RU_k - U_k * ev_k[None, :], axis=0))) / scale_out
-        return ev_k, U_k, res_out
+        return (ev_k, U_k, res_out, Q_all, Y_all) if return_basis else (ev_k, U_k, res_out)
 
     for it in range(1, max_iter + 1):
         ev_k = ev[-k_take:]
@@ -772,11 +847,7 @@ def _prepare_operator_ld(
                 v_p = np.cos((np.pi * b_k / float(p)) * idx_p)
                 rv = np.asarray(R.matvec(v_p), dtype=np.float64).ravel()
                 ru = np.asarray(R.matvec(u_p), dtype=np.float64).ravel()
-                denom = max(
-                    1.0,
-                    float(np.linalg.norm(u_p) * np.linalg.norm(rv)),
-                    float(np.linalg.norm(v_p) * np.linalg.norm(ru)),
-                )
+                denom = max(1.0, float(np.linalg.norm(u_p) * np.linalg.norm(rv)), float(np.linalg.norm(v_p) * np.linalg.norm(ru)))
                 if abs(float(np.dot(u_p, rv) - np.dot(v_p, ru))) > 1e-6 * denom:
                     raise ValueError("LinearOperator LD must be symmetric (|u^T R v - v^T R u| > 1e-6)")
         key = None
@@ -799,7 +870,6 @@ def _prepare_operator_ld(
             lam_tail=0.0,
             u2_row_sum=np.ones(1, dtype=np.float64),
             r2_diag=np.ones(1, dtype=np.float64),
-            ritz_residual=0.0,
             _ld_op=op_use,
         )
         if key is not None:
@@ -811,31 +881,97 @@ def _prepare_operator_ld(
     n_iso = int(iso_idx.size)
     n_cpl = int(cpl_idx.size)
 
-    if max_rank is not None:
-        if max_rank < 1:
-            raise ValueError(f"max_rank must be >= 1, got {max_rank}")
-        k_req = min(n_cpl, int(max_rank))
-    else:
-        k_req = min(n_cpl, 64)
+    if max_rank is not None and max_rank < 1:
+        raise ValueError(f"max_rank must be >= 1, got {max_rank}")
 
     lam_cpl = np.zeros(0, dtype=np.float64)
     U_cpl_sub = np.zeros((n_cpl, 0), dtype=np.float64)
     ritz_res = 0.0
-    if n_cpl > 0 and k_req > 0:
+    rank_mem_capped = False
+    rank_stop_reason = "full_rank"
+    if n_cpl > 0:
         if is_sp and n_iso > 0:
             op_sub: Any = op_use[cpl_idx, :][:, cpl_idx].tocsr()
         else:
             op_sub = op_use
 
-        if k_req >= n_cpl - 1:
-            if is_sp and n_cpl < _DENSE_MAX_P:
-                vs, us = eigh(op_sub.toarray(), check_finite=False)
-                lam_cpl, U_cpl_sub = vs[-k_req:], us[:, -k_req:]
-                ritz_res = 0.0
+        if max_rank is not None:
+            rank_stop_reason = "explicit_max_rank"
+            k_req = min(n_cpl, int(max_rank))
+            if k_req >= n_cpl - 1:
+                if is_sp and n_cpl < _DENSE_MAX_P:
+                    vs, us = eigh(op_sub.toarray(), check_finite=False)
+                    lam_cpl, U_cpl_sub = _trim_exact_top(vs, us, k_req, n_cpl)
+                    ritz_res = 0.0
+                else:
+                    lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req, oversample=0)
             else:
-                lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req, oversample=0)
+                lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req)
         else:
-            lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req)
+            # Adaptive data-driven rank selection capped by measured available RAM
+            # Block-Krylov holds ~8 n_cpl-vectors per column (W[3]+YW[3]+Q0+Y0 = 64*n_cpl bytes).
+            avail_bytes = _available_memory_bytes()
+            mem_budget = _SPARSE_MEM_SHARE * float(avail_bytes)
+            k_mem = max(64, int(mem_budget // max(1, 64 * n_cpl)))
+            k_cap = min(n_cpl, k_mem)
+            krylov_tol = 1e-8
+
+            def _eval_stop(ev_cur: np.ndarray, k_cur: int, ritz_cur: float) -> tuple[bool, bool, str]:
+                r_kept_c = int(ev_cur.size)
+                if r_kept_c >= n_cpl:
+                    return True, False, "full_rank"
+                if r_kept_c > 0:
+                    lam_pos_c = np.maximum(ev_cur, 0.0)
+                    lam_min_c = float(lam_pos_c[0])
+                    n_rem_c = n_cpl - r_kept_c
+                    tr_rem_c = max(0.0, float(n_cpl) - float(np.sum(lam_pos_c)))
+                    if lam_min_c <= 1e-4 or tr_rem_c <= 1e-10 * float(n_cpl):
+                        return True, False, "exact_rank"
+                    lam_tail_c = tr_rem_c / float(n_rem_c)
+                    if lam_min_c <= 1.05 * max(lam_tail_c, 1e-12):
+                        return True, False, "flat_tail"
+                if (
+                    r_kept_c >= 64
+                    and float(lam_pos_c[-1] - lam_min_c) > 1e-6 * max(1.0, float(lam_pos_c[-1]))
+                    and float(lam_pos_c[r_kept_c // 2]) <= 1.05 * max(lam_min_c, 1e-12)
+                ):
+                    return True, False, "flat_spectrum"
+                if k_cur >= k_cap:
+                    if k_cap < n_cpl:
+                        return True, True, "memory_cap"
+                    return True, False, "full_rank"
+                return False, False, ""
+
+            k_cur = min(k_cap, 64)
+            if is_sp and n_cpl < _DENSE_MAX_P and (8 * n_cpl * n_cpl <= _SPARSE_DENSE_EIGH_MAX_BYTES):
+                lam_cpl, U_cpl_sub = eigh(op_sub.toarray(), check_finite=False)
+                ritz_res = 0.0
+                rank_mem_capped = False
+                rank_stop_reason = "full_rank"
+            else:
+                Q_w: np.ndarray | None = None
+                Y_w: np.ndarray | None = None
+                while True:
+                    if is_sp and n_cpl < _DENSE_MAX_P and (6 * (k_cur + 64) >= n_cpl) and (32 * n_cpl * n_cpl <= mem_budget):
+                        lam_cpl, U_cpl_sub = eigh(op_sub.toarray(), check_finite=False)
+                        ritz_res = 0.0
+                        rank_mem_capped = False
+                        rank_stop_reason = "full_rank"
+                        break
+                    if k_cur >= n_cpl - 1:
+                        lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_cur, oversample=0)
+                        rank_mem_capped = False
+                        rank_stop_reason = "full_rank"
+                        break
+                    lam_cpl, U_cpl_sub, ritz_res, Q_w, Y_w = _subspace_eigh(
+                        op_sub, n_cpl, k_cur, tol=krylov_tol, Q_warm=Q_w, Y_warm=Y_w, return_basis=True,
+                    )
+                    stop_now, mem_cap, stop_why = _eval_stop(lam_cpl, k_cur, ritz_res)
+                    if stop_now:
+                        rank_mem_capped = mem_cap
+                        rank_stop_reason = stop_why
+                        break
+                    k_cur = min(k_cap, k_cur * 2)
 
     U_cpl_sub = _canonicalize_signs(U_cpl_sub)
     r_cpl = int(lam_cpl.size)
@@ -906,6 +1042,8 @@ def _prepare_operator_ld(
         u2_row_sum=u2_row_sum,
         r2_diag=r2_diag,
         ritz_residual=ritz_res,
+        rank_memory_capped=rank_mem_capped,
+        rank_stop_reason=rank_stop_reason,
         _ld_op=op_use,
     )
     if key is not None:
@@ -921,8 +1059,9 @@ def prepare_spectral_ld(
     """Return cached exact (dense/FactoredLD) or truncated rank-k (sparse/LinearOperator) eigendecomposition.
 
     Unlike dense arrays and ``FactoredLD(X)`` (which compute the exact positive spectrum),
-    ``scipy.sparse`` and ``LinearOperator`` inputs retain only the leading ``max_rank``
-    eigenpairs (default ``64``) and pool the remaining ``p - k`` eigenvalues into a single
+    ``scipy.sparse`` and ``LinearOperator`` inputs adaptively grow the leading rank
+    (up to ``max_rank`` if given, or 25% of measured available RAM) until the
+    remaining spectrum is negligible or flat, pooling the remaining ``p - k`` eigenvalues into a single
     trace-preserving mean ``lam_tail``. Pass a precomputed ``SpectralLD`` with a larger
     ``max_rank`` directly to ``finemap()`` or ``coloc()`` when higher rank is needed.
     """
@@ -1016,9 +1155,10 @@ def prepare_spectral_ld(
         tol_pos = 1e-10 * max(1.0, float(lam[-1]))
         rank_pos = int(np.sum(lam > tol_pos))
         # Smooth Galwey effective number of independent tests: (sum sqrt(lam))^2 / sum(lam)
-        lam_sum = float(np.sum(lam))
+        lam_meff = np.where(lam > tol_pos, lam, 0.0)
+        lam_sum = float(np.sum(lam_meff))
         if lam_sum > 0.0:
-            m_eff = float((np.sum(np.sqrt(lam))) ** 2 / lam_sum)
+            m_eff = float((np.sum(np.sqrt(lam_meff))) ** 2 / lam_sum)
         else:
             m_eff = float(p)
         m_eff = float(np.clip(m_eff, 1.0, float(p)))
@@ -1038,14 +1178,20 @@ def prepare_spectral_ld(
     return spec
 
 
+
 def spectral_variance(
     lam: np.ndarray,
     sigma2: float,
     s: float,
     tau2: float,
+    a_res: float = 0.0,
+    lam_scale: float = 1.0,
 ) -> np.ndarray:
-    """Compute diagonal eigenvalues d_k of Sigma = sigma2*((1-s)*R + s*I) + tau2*R^2."""
+    """Compute diagonal eigenvalues d_k of Sigma = sigma2*((1-s)*R + s*I) + a_res*R*(c*I+R)^{-1} + tau2*R^2."""
     d = sigma2 * ((1.0 - s) * lam + s) + tau2 * (lam * lam)
+    if a_res != 0.0:
+        lp = np.maximum(lam, 0.0)
+        d = d + a_res * (lp / (lam_scale + lp))
     return np.maximum(d, 1e-12)
 
 
@@ -1054,9 +1200,14 @@ def spectral_variance_scalar(
     sigma2: float,
     s: float,
     tau2: float,
+    a_res: float = 0.0,
+    lam_scale: float = 1.0,
 ) -> float:
     """Scalar version of spectral_variance for implicit tail/nullspace modes."""
     d = sigma2 * ((1.0 - s) * lam_val + s) + tau2 * (lam_val * lam_val)
+    if a_res != 0.0:
+        lp = max(0.0, float(lam_val))
+        d = d + a_res * (lp / (lam_scale + lp))
     return max(float(d), 1e-12)
 
 
@@ -1068,14 +1219,15 @@ def apply_isolated_ld_variance(
     sigma2: float,
     s: float,
     z_vec: np.ndarray | None = None,
+    a_res: float = 0.0,
+    lam_scale: float = 1.0,
 ) -> np.ndarray:
     """Add continuous exchangeable unobserved-LD variance to isolated (monomorphic) variants.
 
-    When a locus contains both coupled (n_cpl > 0) and isolated (n_iso > 0) reference variants,
-    an isolated variant has unobserved LD to the coupled block. Weighting the coupled block's
-    excess signal energy sig_cpl = max(0, mean(uz_cpl^2) - 1) by the exact isotropic mismatch
-    variance fraction w_mis = mean(clip((sigma2 * s) / d_cpl, 0, 1)) gives a smooth law with
-    w_mis = 0 identically at s = 0 (even when sigma2 > 1 or tau2 > 0) and zero threshold gate.
+    Weights coupled-block excess signal energy ``sig_cpl = max(0, mean(z_cpl^2) - 1)``
+    by the exact coupled-mode mismatch variance fraction
+    ``w_mis = mean(clip((sigma2*s + a_res*lam/(lam_scale+lam)) / d_cpl, 0, 1))``,
+    vanishing identically when ``s == 0`` and ``a_res == 0``.
     """
     iso_m = spec.is_isolated
     if not np.any(iso_m):
@@ -1085,14 +1237,15 @@ def apply_isolated_ld_variance(
     if not np.any(cpl_pos):
         return dv
     if spec.is_thin and z_vec is not None:
-        q_tail = spec.tail_energy_from_z(z_vec, uz)
-        n_cpl_tot = int(np.sum(cpl_m)) + int(spec.n_null_implicit)
-        sig_cpl = max(0.0, (float(np.sum(uz[cpl_m] * uz[cpl_m])) + q_tail) / float(max(1, n_cpl_tot)) - 1.0)
+        n_cpl = max(1, int(spec.p - int(np.sum(iso_m))))
+        z_cpl = z_vec - spec.U[:, iso_m] @ uz[iso_m]
+        sig_cpl = max(0.0, float(np.dot(z_cpl, z_cpl)) / float(n_cpl) - 1.0)
     else:
         sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)
     if sig_cpl <= 0.0:
         return dv
-    w_mis = float(np.mean(np.clip((sigma2 * s) / dv[cpl_pos], 0.0, 1.0)))
+    mis_num = sigma2 * s + (a_res * (lam_clean[cpl_pos] / (lam_scale + lam_clean[cpl_pos])) if a_res != 0.0 else 0.0)
+    w_mis = float(np.mean(np.clip(mis_num / dv[cpl_pos], 0.0, 1.0)))
     if w_mis <= 0.0:
         return dv
     out = dv.copy()
@@ -1153,17 +1306,12 @@ def active_spectral_mask(
     if d0 == 0:
         return pos
     q_pos = np.maximum(q, 0.0)
-    if n_null_implicit == 0:
-        q_mean = float(np.mean(q_pos)) if q_pos.size else 0.0
-        tol_q = max(1e-4, 1e-5 * q_mean)
-        q0_bar = float(np.sum(q_pos[null])) / float(d0)
-    else:
-        q_imp = max(0.0, float(q_null_implicit))
-        tot_modes = int(q_pos.size) + int(n_null_implicit)
-        q_mean = float(np.sum(q_pos) + q_imp) / float(max(1, tot_modes))
-        tol_q = max(1e-4, 1e-5 * q_mean)
-        q0_sum = float(np.sum(q_pos[null])) + (q_imp if d0_imp > 0 else 0.0)
-        q0_bar = q0_sum / float(d0)
+    q_imp = max(0.0, float(q_null_implicit)) if n_null_implicit > 0 else 0.0
+    tot_modes = int(q_pos.size) + max(0, int(n_null_implicit))
+    q_mean = float(np.sum(q_pos) + q_imp) / float(max(1, tot_modes))
+    tol_q = 1e-10 * max(1.0, q_mean)
+    q0_sum = float(np.sum(q_pos[null])) + (q_imp if d0_imp > 0 else 0.0)
+    q0_bar = q0_sum / float(d0)
     if q0_bar > tol_q:
         return np.ones_like(pos, dtype=bool)
     return pos
@@ -1184,40 +1332,30 @@ def pool_nullspace_summary(
     k = lam_arr.shape[0]
     if k == 0 and n_null_implicit == 0:
         return lam_arr.copy(), q_out, False, 0.0, 0
-    lam_max = max(1e-12, float(np.max(lam_arr)) if k > 0 else float(lam_tail))
+    lam_max = max(1e-12, float(np.max(lam_arr)) if k > 0 else 1.0)
     tol_null = max(1e-5 * lam_max, 4.0 * max(0.0, -float(lam_min_raw)))
     lam_out = np.where(lam_arr <= tol_null, 0.0, lam_arr)
     if is_isolated is not None:
         lam_out = np.where(np.asarray(is_isolated, dtype=bool), lam_arr, lam_out)
 
-    # Pool only the coupled ker(R) nullspace (lam == 0); never pool repeated positive
-    # eigenvalues (which would turn robust Student-t/median scoring into a mean).
     null = lam_out == 0.0
     if is_isolated is not None:
         null = null & (~np.asarray(is_isolated, dtype=bool))
     d0_exp = int(np.sum(null))
     d0_imp = int(n_null_implicit) if (n_null_implicit > 0 and lam_tail <= tol_null) else 0
     d0_tot = d0_exp + d0_imp
+    q_imp = max(0.0, float(q_null_implicit)) if n_null_implicit > 0 else 0.0
 
     q0_bar = 0.0
     has_null = False
-    if n_null_implicit == 0:
-        if d0_exp > 1:
-            q_out[null] = float(np.mean(q_out[null]))
-        if d0_exp > 0:
-            q0_bar = float(q_out[null][0])
-            q_mean = float(np.mean(q_out))
-            tol_q = max(1e-4, 1e-5 * q_mean)
-            has_null = q0_bar > tol_q
-    elif d0_tot > 0:
-        q_imp = max(0.0, float(q_null_implicit))
+    if d0_tot > 0:
         q0_sum = float(np.sum(q_out[null])) + (q_imp if d0_imp > 0 else 0.0)
         q0_bar = q0_sum / float(d0_tot)
         if d0_exp > 0:
             q_out[null] = q0_bar
-        tot_modes = k + int(n_null_implicit)
+        tot_modes = k + max(0, int(n_null_implicit))
         q_mean = float(np.sum(q_out) + q_imp) / float(max(1, tot_modes))
-        tol_q = max(1e-4, 1e-5 * q_mean)
+        tol_q = 1e-10 * max(1.0, q_mean)
         has_null = q0_bar > tol_q
     return lam_out, q_out, has_null, q0_bar, d0_imp
 
@@ -1242,3 +1380,506 @@ def pool_nullspace_energy(
         lam_tail=lam_tail,
     )
     return lam_out, q_out, has_null
+
+
+# Exact Gaussian-consistency scale for Student-t (nu=3) scale-mixture MLE:
+# unique s* where E_{Z~N(0,1)}[4 Z^2 / (3 s* + Z^2)] = 1.
+_STUDENT_T3_GAUSS_SCALE = 0.6296619811716412
+
+
+def _solve_spd_small(
+    H: tuple[tuple[float, ...], ...],
+    g: tuple[float, ...],
+    free_idx: list[int],
+) -> tuple[float, ...] | None:
+    """Direct exact Cholesky/Cramer solve for 1x1..4x4 SPD systems (zero np.ix_ overhead)."""
+    k = len(free_idx)
+    if k == 1:
+        i0 = free_idx[0]
+        h00 = H[i0][i0] + 1e-13
+        if h00 <= 0.0:
+            return None
+        return (-g[i0] / h00,)
+    if k == 2:
+        i0, i1 = free_idx[0], free_idx[1]
+        a = H[i0][i0] + 1e-13
+        b = H[i0][i1]
+        d = H[i1][i1] + 1e-13
+        det = a * d - b * b
+        if a <= 0.0 or det <= 1e-24 * max(1.0, a * d):
+            return None
+        inv_det = 1.0 / det
+        g0, g1 = -g[i0], -g[i1]
+        return ((d * g0 - b * g1) * inv_det, (-b * g0 + a * g1) * inv_det)
+    if k == 3:
+        i0, i1, i2 = free_idx[0], free_idx[1], free_idx[2]
+        a00 = H[i0][i0] + 1e-13
+        a01 = H[i0][i1]
+        a02 = H[i0][i2]
+        a11 = H[i1][i1] + 1e-13
+        a12 = H[i1][i2]
+        a22 = H[i2][i2] + 1e-13
+        if a00 <= 0.0:
+            return None
+        l00 = math.sqrt(a00)
+        l10 = a01 / l00
+        d1 = a11 - l10 * l10
+        if d1 <= 1e-24 * max(1.0, a11):
+            return None
+        l11 = math.sqrt(d1)
+        l20 = a02 / l00
+        l21 = (a12 - l20 * l10) / l11
+        d2 = a22 - l20 * l20 - l21 * l21
+        if d2 <= 1e-24 * max(1.0, a22):
+            return None
+        l22 = math.sqrt(d2)
+        y0 = -g[i0] / l00
+        y1 = (-g[i1] - l10 * y0) / l11
+        y2 = (-g[i2] - l20 * y0 - l21 * y1) / l22
+        x2 = y2 / l22
+        x1 = (y1 - l21 * x2) / l11
+        x0 = (y0 - l10 * x1 - l20 * x2) / l00
+        return (x0, x1, x2)
+    a00 = H[0][0] + 1e-13
+    a01 = H[0][1]
+    a02 = H[0][2]
+    a03 = H[0][3]
+    a11 = H[1][1] + 1e-13
+    a12 = H[1][2]
+    a13 = H[1][3]
+    a22 = H[2][2] + 1e-13
+    a23 = H[2][3]
+    a33 = H[3][3] + 1e-13
+    if a00 <= 0.0:
+        return None
+    l00 = math.sqrt(a00)
+    l10 = a01 / l00
+    d1 = a11 - l10 * l10
+    if d1 <= 1e-24 * max(1.0, a11):
+        return None
+    l11 = math.sqrt(d1)
+    l20 = a02 / l00
+    l21 = (a12 - l20 * l10) / l11
+    d2 = a22 - l20 * l20 - l21 * l21
+    if d2 <= 1e-24 * max(1.0, a22):
+        return None
+    l22 = math.sqrt(d2)
+    l30 = a03 / l00
+    l31 = (a13 - l30 * l10) / l11
+    l32 = (a23 - l30 * l20 - l31 * l21) / l22
+    d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32
+    if d3 <= 1e-24 * max(1.0, a33):
+        return None
+    l33 = math.sqrt(d3)
+    y0 = -g[0] / l00
+    y1 = (-g[1] - l10 * y0) / l11
+    y2 = (-g[2] - l20 * y0 - l21 * y1) / l22
+    y3 = (-g[3] - l30 * y0 - l31 * y1 - l32 * y2) / l33
+    x3 = y3 / l33
+    x2 = (y2 - l32 * x3) / l22
+    x1 = (y1 - l21 * x2 - l31 * x3) / l11
+    x0 = (y0 - l10 * x1 - l20 * x2 - l30 * x3) / l00
+    return (x0, x1, x2, x3)
+
+
+def fit_spectral_basis_is(
+    lam: np.ndarray,
+    q: np.ndarray,
+    w: np.ndarray,
+    allow_tau: bool = True,
+    is_null: np.ndarray | None = None,
+    robust: bool = False,
+    p_tot: float | None = None,
+) -> np.ndarray:
+    """Exact Itakura-Saito MLE (or Gaussian-consistent Student-t nu=3 MLE) for:
+        d = a0 + a1 * (lam + u * c(K * a0) * lam / (1 + lam)) + tau2 * lam^2,
+        c(x) = x^2 / (1 + x^2),  K = p_tot,  u in [0, 1],
+    with exact physical bounds: a0 >= 0, u in [0, 1], a1 >= 1, tau2 >= 0.
+    Vanishes smoothly with zero slope at a0 = 0 (c(0) = c'(0) = 0), eliminating
+    spurious resolvent variance on matched LD while preserving full Stieltjes-resolvent
+    power under finite-sample / out-of-sample LD mismatch.
+    Returns [a0, a_res, a1] (or [a0, a_res, a1, tau2] if allow_tau).
+    """
+    w_tot = max(1e-12, float(np.sum(w)))
+    K = float(p_tot) if p_tot is not None else w_tot
+    wn_all = w / w_tot
+    c3 = 3.0 * _STUDENT_T3_GAUSS_SCALE
+
+    # Split pooled ker(R) null modes into an exact scalar pair (w0_n, q0_n) to avoid
+    # per-iteration np.where over positive modes.
+    has_null = is_null is not None and bool(np.any(is_null))
+    if has_null:
+        null_m = np.asarray(is_null, dtype=bool)
+        pos_m = ~null_m
+        w0_n = float(np.sum(wn_all[null_m]))
+        q0_n = float(np.sum(wn_all[null_m] * q[null_m])) / max(1e-18, w0_n)
+        lp = lam[pos_m]
+        qp = q[pos_m]
+        wnp = wn_all[pos_m]
+    else:
+        w0_n = 0.0
+        q0_n = 0.0
+        lp = lam
+        qp = q
+        wnp = wn_all
+
+    wnp_q = wnp * qp
+    lp2 = lp * lp
+    lp3 = lp2 * lp
+    lp4 = lp2 * lp2
+    res_b = lp / (1.0 + lp)
+
+    def _cap(a0: float) -> tuple[float, float]:
+        x = K * a0
+        x2 = x * x
+        inv1 = 1.0 / (1.0 + x2)
+        return x2 * inv1, (2.0 * K * x) * (inv1 * inv1)
+
+    def _run_newton_3(x3_init: np.ndarray, use_tau: bool) -> tuple[np.ndarray, float]:
+        nc3 = 3 if use_tau else 2
+        a0 = max(float(x3_init[0]), 0.0)
+        a1 = max(float(x3_init[1]), 1.0)
+        t2 = max(float(x3_init[2]), 0.0) if use_tau else 0.0
+
+        def _ob3(v0: float, v1: float, v2: float) -> float:
+            d = v0 + v1 * lp + (v2 * lp2 if use_tau else 0.0)
+            np.maximum(d, 1e-12, out=d)
+            if not robust:
+                f0 = float(np.dot(wnp, np.log(d)) + np.dot(wnp_q, 1.0 / d))
+            else:
+                f0 = float(np.dot(wnp, np.log(d) + 4.0 * np.log1p(qp / (c3 * d))))
+            if has_null:
+                d0 = max(v0, 1e-12)
+                f0 += w0_n * (math.log(d0) + q0_n / d0)
+            return f0
+
+        def _ev3(v0: float, v1: float, v2: float, use_fi: bool = False) -> tuple[float, tuple[float, ...], tuple[tuple[float, ...], ...]]:
+            d = v0 + v1 * lp + (v2 * lp2 if use_tau else 0.0)
+            np.maximum(d, 1e-12, out=d)
+            inv = 1.0 / d
+            inv2 = inv * inv
+            if not robust:
+                f0 = float(np.dot(wnp, np.log(d)) + np.dot(wnp_q, inv))
+                g_w = wnp * inv - wnp_q * inv2
+                hw = (wnp * inv2) if use_fi else (wnp * (2.0 * qp * inv - 1.0) * inv2)
+            else:
+                qd = qp * inv
+                den = c3 + qd
+                inv_den = 1.0 / den
+                f0 = float(np.dot(wnp, np.log(d) + 4.0 * np.log1p(qd / c3)))
+                g_w = wnp * inv * (1.0 - 4.0 * qd * inv_den)
+                hw = wnp * inv2 * (4.0 * qd * (2.0 * c3 + qd) * (inv_den * inv_den) - 1.0)
+                if use_fi:
+                    np.maximum(hw, 1e-14, out=hw)
+            g0_0 = float(g_w.sum())
+            g0_1 = float(np.dot(g_w, lp))
+            h00 = float(hw.sum())
+            h01 = float(np.dot(hw, lp))
+            h11 = float(np.dot(hw, lp2))
+            if has_null:
+                d0 = max(v0, 1e-12)
+                inv0 = 1.0 / d0
+                f0 += w0_n * (math.log(d0) + q0_n * inv0)
+                g0_0 += w0_n * (inv0 - q0_n * inv0 * inv0)
+                h00 += (w0_n * inv0 * inv0) if use_fi else (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv0 * inv0)
+            if use_tau:
+                g0_2 = float(np.dot(g_w, lp2))
+                h12 = float(np.dot(hw, lp3))
+                h22 = float(np.dot(hw, lp4))
+                return f0, (g0_0, g0_1, g0_2), ((h00, h01, h11), (h01, h11, h12), (h11, h12, h22))
+            return f0, (g0_0, g0_1), ((h00, h01), (h01, h11))
+
+        f0 = _ob3(a0, a1, t2)
+        g: tuple[float, ...] = (0.0, 0.0, 0.0) if use_tau else (0.0, 0.0)
+        free_idx: list[int] = []
+        for _ in range(25):
+            f0, g, H = _ev3(a0, a1, t2, use_fi=False)
+            free_idx = []
+            if a0 > 1e-13 or g[0] < 0.0:
+                free_idx.append(0)
+            if a1 > 1.0 + 1e-13 or g[1] < 0.0:
+                free_idx.append(1)
+            if use_tau and (t2 > 1e-13 or g[2] < 0.0):
+                free_idx.append(2)
+            if not free_idx or max(abs(g[i]) for i in free_idx) < 1e-12:
+                break
+            sf = _solve_spd_small(H, g, free_idx)
+            if sf is None or sum(g[i] * sv for i, sv in zip(free_idx, sf)) >= 0.0:
+                _, _, H_fi = _ev3(a0, a1, t2, use_fi=True)
+                sf = _solve_spd_small(H_fi, g, free_idx)
+                if sf is None:
+                    break
+            s0 = s1 = s2 = 0.0
+            for idx_i, sv in zip(free_idx, sf):
+                if idx_i == 0:
+                    s0 = sv
+                elif idx_i == 1:
+                    s1 = sv
+                else:
+                    s2 = sv
+            alpha = 1.0
+            accepted = False
+            while alpha > 1e-8:
+                n0 = max(a0 + alpha * s0, 0.0)
+                n1 = max(a1 + alpha * s1, 1.0)
+                n2 = max(t2 + alpha * s2, 0.0) if use_tau else 0.0
+                fn = _ob3(n0, n1, n2)
+                if fn <= f0 - 1e-15 or (fn <= f0 + 1e-14 * max(1.0, abs(f0)) and max(abs(n0 - a0), abs(n1 - a1), abs(n2 - t2)) < 1e-7):
+                    a0, a1, t2, f0 = n0, n1, n2, fn
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+        x3 = np.array([a0, a1, t2][:nc3], dtype=np.float64)
+        if free_idx and max(abs(g[i]) for i in free_idx) >= 1e-10:
+            from scipy.optimize import minimize
+            lb3 = np.array([0.0, 1.0, 0.0][:nc3], dtype=np.float64)
+            def _fg3(xv: np.ndarray) -> tuple[float, np.ndarray]:
+                fv, gv, _ = _ev3(float(xv[0]), float(xv[1]), float(xv[2]) if use_tau else 0.0, use_fi=True)
+                return fv, np.array(gv, dtype=np.float64)
+            bnds3 = [(0.0, None), (1.0, None)] + ([(0.0, None)] if use_tau else [])
+            r3 = minimize(_fg3, x3, jac=True, method="L-BFGS-B", bounds=bnds3, options={"maxiter": 80, "ftol": 1e-15, "gtol": 1e-13})
+            if np.all(np.isfinite(r3.x)):
+                xc = np.maximum(r3.x, lb3)
+                fc = _ob3(float(xc[0]), float(xc[1]), float(xc[2]) if use_tau else 0.0)
+                if fc <= f0:
+                    x3 = xc
+                    f0 = fc
+        return x3, f0
+
+    def _solve_3_mode(use_tau: bool, warm3: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+        nc3 = 3 if use_tau else 2
+        if warm3 is not None:
+            return _run_newton_3(warm3, use_tau)
+        t0_init = max(q0_n, 1e-6) if has_null else 1e-3
+        t0, t1, t2 = t0_init, 1.0, (1e-4 if use_tau else 0.0)
+        for _ in range(5):
+            d = t0 + t1 * lp + (t2 * lp2 if use_tau else 0.0)
+            np.maximum(d, 1e-12, out=d)
+            inv = 1.0 / d
+            if robust:
+                qe = qp * (4.0 / (c3 + qp * inv))
+                w_num = wnp * qe * (inv * inv)
+            else:
+                w_num = wnp_q * (inv * inv)
+            w_den = wnp * inv
+            num0 = float(w_num.sum())
+            den0 = float(w_den.sum())
+            if has_null:
+                d0 = max(t0, 1e-12)
+                inv0 = 1.0 / d0
+                num0 += w0_n * q0_n * inv0 * inv0
+                den0 += w0_n * inv0
+            t0 *= math.sqrt(max(num0, 0.0) / max(den0, 1e-18))
+            t1 *= math.sqrt(max(float(np.dot(w_num, lp)), 0.0) / max(float(np.dot(w_den, lp)), 1e-18))
+            if t1 < 1.0:
+                t1 = 1.0
+            if use_tau:
+                t2 *= math.sqrt(max(float(np.dot(w_num, lp2)), 0.0) / max(float(np.dot(w_den, lp2)), 1e-18))
+        x_best, f_best = _run_newton_3(np.array([t0, t1, t2][:nc3], dtype=np.float64), use_tau)
+        if use_tau:
+            # Second polygenic start avoids non-convex t2=0 local minimum trap
+            mom_t2 = float(np.sum(wnp * np.maximum(qp - lp, 0.0)) / max(1e-12, float(np.dot(wnp, lp2))))
+            t2_b = max(0.05, min(10.0, mom_t2))
+            x_b, f_b = _run_newton_3(np.array([t0_init, 1.0, t2_b], dtype=np.float64), True)
+            if f_b < f_best:
+                x_best, f_best = x_b, f_b
+        return x_best, f_best
+
+    def _fit_4_mode(use_tau: bool, warm3: np.ndarray | None = None) -> tuple[np.ndarray, float]:
+        nc_m = 4 if use_tau else 3
+        x3, f3 = _solve_3_mode(use_tau, warm3=warm3)
+        c3_val, _ = _cap(float(x3[0]))
+        a0_3, a1_3 = float(x3[0]), float(x3[1])
+        t2_3 = float(x3[2]) if use_tau else 0.0
+        if c3_val <= 1e-6:
+            out = np.empty(nc_m, dtype=np.float64)
+            out[0] = a0_3
+            out[1] = 0.0
+            out[2] = a1_3
+            if use_tau:
+                out[3] = t2_3
+            return out, f3
+        d3 = a0_3 + a1_3 * lp + (t2_3 * lp2 if use_tau else 0.0)
+        np.maximum(d3, 1e-12, out=d3)
+        inv3 = 1.0 / d3
+        if not robust:
+            g_w3 = wnp * inv3 - wnp_q * (inv3 * inv3)
+        else:
+            qd3 = qp * inv3
+            g_w3 = wnp * inv3 * (1.0 - 4.0 * qd3 / (c3 + qd3))
+        if float(np.dot(g_w3, (a1_3 * c3_val) * res_b)) >= 0.0:
+            out = np.empty(nc_m, dtype=np.float64)
+            out[0] = a0_3
+            out[1] = 0.0
+            out[2] = a1_3
+            if use_tau:
+                out[3] = t2_3
+            return out, f3
+
+        def _ob4(v0: float, v1: float, v2: float, v3: float) -> float:
+            c, _ = _cap(v0)
+            d = v0 + v2 * (lp + (v1 * c) * res_b) + (v3 * lp2 if use_tau else 0.0)
+            np.maximum(d, 1e-12, out=d)
+            if not robust:
+                f0 = float(np.dot(wnp, np.log(d)) + np.dot(wnp_q, 1.0 / d))
+            else:
+                f0 = float(np.dot(wnp, np.log(d) + 4.0 * np.log1p(qp / (c3 * d))))
+            if has_null:
+                d0 = max(v0, 1e-12)
+                f0 += w0_n * (math.log(d0) + q0_n / d0)
+            return f0
+
+        def _ev4(v0: float, v1: float, v2: float, v3: float, use_fi: bool = False) -> tuple[float, tuple[float, ...], tuple[tuple[float, ...], ...]]:
+            c, dc = _cap(v0)
+            lg = lp + (v1 * c) * res_b
+            d = v0 + v2 * lg + (v3 * lp2 if use_tau else 0.0)
+            np.maximum(d, 1e-12, out=d)
+            inv = 1.0 / d
+            inv2 = inv * inv
+            if not robust:
+                f0 = float(np.dot(wnp, np.log(d)) + np.dot(wnp_q, inv))
+                g_w = wnp * inv - wnp_q * inv2
+                hw = (wnp * inv2) if use_fi else (wnp * (2.0 * qp * inv - 1.0) * inv2)
+            else:
+                qd = qp * inv
+                den = c3 + qd
+                inv_den = 1.0 / den
+                f0 = float(np.dot(wnp, np.log(d) + 4.0 * np.log1p(qd / c3)))
+                g_w = wnp * inv * (1.0 - 4.0 * qd * inv_den)
+                hw = wnp * inv2 * (4.0 * qd * (2.0 * c3 + qd) * (inv_den * inv_den) - 1.0)
+                if use_fi:
+                    np.maximum(hw, 1e-14, out=hw)
+            j0 = 1.0 + (v2 * v1 * dc) * res_b
+            j1 = (v2 * c) * res_b
+            j2 = lg
+            g0_0 = float(np.dot(g_w, j0))
+            g0_1 = float(np.dot(g_w, j1))
+            g0_2 = float(np.dot(g_w, j2))
+            hw_j0 = hw * j0
+            hw_j1 = hw * j1
+            hw_j2 = hw * j2
+            h00 = float(np.dot(hw_j0, j0))
+            h01 = float(np.dot(hw_j0, j1))
+            h02 = float(np.dot(hw_j0, j2))
+            h11 = float(np.dot(hw_j1, j1))
+            h12 = float(np.dot(hw_j1, j2))
+            h22 = float(np.dot(hw_j2, j2))
+            if has_null:
+                d0 = max(v0, 1e-12)
+                inv0 = 1.0 / d0
+                f0 += w0_n * (math.log(d0) + q0_n * inv0)
+                g0_0 += w0_n * (inv0 - q0_n * inv0 * inv0)
+                h00 += (w0_n * inv0 * inv0) if use_fi else (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv0 * inv0)
+            if use_tau:
+                g0_3 = float(np.dot(g_w, lp2))
+                h03 = float(np.dot(hw_j0, lp2))
+                h13 = float(np.dot(hw_j1, lp2))
+                h23 = float(np.dot(hw_j2, lp2))
+                h33 = float(np.dot(hw, lp4))
+                return f0, (g0_0, g0_1, g0_2, g0_3), (
+                    (h00, h01, h02, h03),
+                    (h01, h11, h12, h13),
+                    (h02, h12, h22, h23),
+                    (h03, h13, h23, h33),
+                )
+            return f0, (g0_0, g0_1, g0_2), ((h00, h01, h02), (h01, h11, h12), (h02, h12, h22))
+
+        v0 = max(a0_3, 0.0)
+        v1 = 0.5
+        v2 = max(a1_3, 1.0)
+        v3 = max(t2_3, 0.0) if use_tau else 0.0
+        f0 = _ob4(v0, v1, v2, v3)
+        g: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0) if use_tau else (0.0, 0.0, 0.0)
+        free_idx: list[int] = []
+        for _ in range(30):
+            f0, g, H = _ev4(v0, v1, v2, v3, use_fi=False)
+            free_idx = []
+            if v0 > 1e-13 or g[0] < 0.0:
+                free_idx.append(0)
+            if (v1 > 1e-13 or g[1] < 0.0) and (v1 < 1.0 - 1e-13 or g[1] > 0.0):
+                free_idx.append(1)
+            if v2 > 1.0 + 1e-13 or g[2] < 0.0:
+                free_idx.append(2)
+            if use_tau and (v3 > 1e-13 or g[3] < 0.0):
+                free_idx.append(3)
+            if not free_idx or max(abs(g[i]) for i in free_idx) < 1e-12:
+                break
+            sf = _solve_spd_small(H, g, free_idx)
+            if sf is None or sum(g[i] * sv for i, sv in zip(free_idx, sf)) >= 0.0:
+                _, _, H_fi = _ev4(v0, v1, v2, v3, use_fi=True)
+                sf = _solve_spd_small(H_fi, g, free_idx)
+                if sf is None:
+                    break
+            s0 = s1 = s2 = s3 = 0.0
+            for idx_i, sv in zip(free_idx, sf):
+                if idx_i == 0:
+                    s0 = sv
+                elif idx_i == 1:
+                    s1 = sv
+                elif idx_i == 2:
+                    s2 = sv
+                else:
+                    s3 = sv
+            alpha = 1.0
+            accepted = False
+            while alpha > 1e-8:
+                n0 = max(v0 + alpha * s0, 0.0)
+                n1 = min(1.0, max(v1 + alpha * s1, 0.0))
+                n2 = max(v2 + alpha * s2, 1.0)
+                n3 = max(v3 + alpha * s3, 0.0) if use_tau else 0.0
+                fn = _ob4(n0, n1, n2, n3)
+                if fn <= f0 - 1e-15 or (fn <= f0 + 1e-14 * max(1.0, abs(f0)) and max(abs(n0 - v0), abs(n1 - v1), abs(n2 - v2), abs(n3 - v3)) < 1e-7):
+                    v0, v1, v2, v3, f0 = n0, n1, n2, n3, fn
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
+                break
+        x = np.array([v0, v1, v2, v3][:nc_m], dtype=np.float64)
+        if free_idx and max(abs(g[i]) for i in free_idx) >= 1e-10:
+            from scipy.optimize import minimize
+            lb = np.array([0.0, 0.0, 1.0, 0.0][:nc_m], dtype=np.float64)
+            ub = np.array([np.inf, 1.0, np.inf, np.inf][:nc_m], dtype=np.float64)
+            def _fg_fb(xv: np.ndarray) -> tuple[float, np.ndarray]:
+                f_v, g_v, _ = _ev4(float(xv[0]), float(xv[1]), float(xv[2]), float(xv[3]) if use_tau else 0.0, use_fi=True)
+                return f_v, np.array(g_v, dtype=np.float64)
+            bnds = [(0.0, None), (0.0, 1.0), (1.0, None)] + ([(0.0, None)] if use_tau else [])
+            rfb = minimize(_fg_fb, x, jac=True, method="L-BFGS-B", bounds=bnds, options={"maxiter": 80, "ftol": 1e-15, "gtol": 1e-13})
+            if np.all(np.isfinite(rfb.x)):
+                xc = np.clip(rfb.x, lb, ub)
+                fc = _ob4(float(xc[0]), float(xc[1]), float(xc[2]), float(xc[3]) if use_tau else 0.0)
+                if fc <= f0:
+                    x = xc
+                    f0 = fc
+        if f3 <= f0:
+            out = np.empty(nc_m, dtype=np.float64)
+            out[0] = a0_3
+            out[1] = 0.0
+            out[2] = a1_3
+            if use_tau:
+                out[3] = t2_3
+            return out, f3
+        c_f, _ = _cap(float(x[0]))
+        out = np.empty(nc_m, dtype=np.float64)
+        out[0] = x[0]
+        out[1] = x[1] * c_f * x[2]
+        out[2] = x[2]
+        if use_tau:
+            out[3] = x[3]
+        return out, f0
+
+    if not allow_tau:
+        out, _ = _fit_4_mode(False)
+        return out
+    out_tau, f_tau = _fit_4_mode(True)
+    if robust or out_tau[3] <= 0.0:
+        return out_tau
+    # Smooth zero-constant Self-Liang boundary likelihood-ratio weight q_tau = sigmoid(2*delta_ll)
+    # (exact 0.5 boundary weight at delta_ll = 0, converging exponentially to 1 on true polygenic loci)
+    # prevents variational-EM tau2 runaway collapse on sparse multi-signal loci.
+    _, f_notau = _fit_4_mode(False, warm3=np.array([out_tau[0], out_tau[2]], dtype=np.float64))
+    lr_stat = max(0.0, w_tot * (f_notau - f_tau))
+    out_tau[3] = sigmoid(lr_stat) * out_tau[3]
+    return out_tau

@@ -65,6 +65,7 @@ def reference_finemap_fixed_noise(
     sigma2: float = 1.0,
     s: float = 0.0,
     tau2: float = 0.0,
+    a_res: float = 0.0,
 ) -> dict[str, np.ndarray | float]:
     """Direct explicit-matrix IBSS twin reference for z ~ N(R b, Sigma(sigma2, s, tau2)).
 
@@ -98,14 +99,20 @@ def reference_finemap_fixed_noise(
     m_eff = float(np.clip((np.sum(np.sqrt(lam_pos))) ** 2 / max(lam_sum, 1e-12), 1.0, float(p)))
     tol_l = max(1e-6 * max(1e-12, float(np.max(lam_pos))), 4.0 * max(0.0, -lam_min_raw))
     lam = np.where((lam_pos > tol_l) | is_iso_mode, lam_pos, 0.0)
-    d = np.maximum(sigma2 * ((1.0 - s) * lam + s) + tau2 * lam * lam, 1e-12)
+    d = np.maximum(
+        sigma2 * ((1.0 - s) * lam + s)
+        + (a_res * (lam / (1.0 + lam)) if a_res != 0.0 else 0.0)
+        + tau2 * lam * lam,
+        1e-12,
+    )
     cpl_m = ~is_iso_mode
     cpl_pos = cpl_m & (lam > 0.0)
     if np.any(is_iso_mode) and np.any(cpl_pos):
         uz = vecs.T @ z
         sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)
         if sig_cpl > 0.0:
-            w_mis = float(np.mean(np.clip((sigma2 * s) / d[cpl_pos], 0.0, 1.0)))
+            mis_num = sigma2 * s + (a_res * (lam[cpl_pos] / (1.0 + lam[cpl_pos])) if a_res != 0.0 else 0.0)
+            w_mis = float(np.mean(np.clip(mis_num / d[cpl_pos], 0.0, 1.0)))
             d[is_iso_mode] = d[is_iso_mode] + w_mis * sig_cpl
     P = (vecs * (1.0 / d)) @ vecs.T
     R_psd = (vecs * lam) @ vecs.T

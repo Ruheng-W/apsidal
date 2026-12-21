@@ -1,4 +1,6 @@
-# APSIDAL (`16e3faa`) — C3 Adversarial Constant-Cliff Audit & Canonicalization
+# APSIDAL v0.4.0 — C3 Constant-Cliff Audit (`1,617 -> 2,101` literals; `10` open rows + `3` accepted declared priors)
+
+> **Current `v0.4.0` state:** AST literals `1,617 -> 2,101` (`+484` vs `v0.3.1`); **`10` open `CLIFF/HEURISTIC` rows** + `3` accepted declared priors (see [v0.4.0 Update](#v040-update-2026-12-20--10-open-cliffs--3-vs-v031-3-accepted-declared-priors) below; Sections A–B retain the historical baseline with updated line citations).
 
 - **Repository / Base SHA:** `openevidence/apsidal` @ `16e3faa` (`v0.2.0`, 9 Python files, 1 C++20 file)
 - **Inventory totals (AST):** 2 Python named constants, 0 C++ named constants, 303 Python inline non-trivial literals (305 Python total), plus 2 distinct non-trivial C++ literals (`1e-12`, `1e-3`) and 12 skipped small-integer/`0.5` algorithmic literals inspected manually.
@@ -44,16 +46,16 @@ Legend:
 
 | Location | Symbol / Literal | Value | Class | Empirical Probe / Perturbation Evidence | Disposition / Edge Case Covered |
 |---|---|---:|---|---|---|
-| `_coloc.py:44` | Standalone `p1` rate | `1e-4` (clip `1e-3..0.25`) | `CLIFF/HEURISTIC` | Borderline `z=6, r=0.72` standalone `coloc`: `p1=2.5e-5` -> `H3_FPR=0.76, H1_FPR=0.16`; `1e-4` -> `0.64 / 0.20`; `4e-4` -> `0.32 / 0.20` (`-44 pp`). | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Unidentifiable from `N = 1` pair; matches Wallace `coloc.abf` (`1e-4`). `coloc_batch()` learns `(p0..p4)` via EM. |
-| `_coloc.py:49` | Standalone `p4_base` frac | `0.05` | `CLIFF/HEURISTIC` | Borderline `z=6, r=0.72` standalone `coloc`: `0.01` -> `H3_FPR=0.20, H1_FPR=0.08`; `0.05` -> `0.64 / 0.20`; `0.20` -> `0.84 / 0.56` (`+64 pp`). | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Equivalent to Wallace `p12 = 5e-6` (`0.05 * p1`). `coloc_batch()` eliminates it via EM. |
-| `_coloc.py:76` | Min positive modes for `rho` | `10` | `CLIFF/HEURISTIC` | Independent pure nulls: `p=9` gives `0%` non-zero `rho_overlap`; `p=10` gives `31%` non-zero (max `0.80`). | **ACCEPTED (OPEN — tracked for replacement):** Minimum rank guard (`p >= 20` is recommended in `CLAIM.md`). |
-| `_coloc.py:350` | Standalone `v_alt` | `64.0` (batch clip `16..1e4`) | `CLIFF/HEURISTIC` (mild) | Borderline `z1=6, z2=2.5` (`H1`, trait 2 `L=0`): `v_alt=16` -> `H1_FPR=0.32`; `64` -> `0.20`; `256` -> `0.20`. | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Non-null probe variance for `L = 0` single-locus calls; `coloc_batch()` uses median active `E[b^2]`. |
-| `_spectral.py:141` | `iso_mask` off-diag tol | `1e-12` | `CLIFF/HEURISTIC` | `p=120, K=12, z~10+N(0,1)`: `eps=0` (`max_off=0`) -> `12` CSs; `eps=1e-15` (`7.68e-14`) -> `12` CSs; `eps=1e-13` (`7.69e-12`) -> **`0` CSs**. | **ACCEPTED (OPEN — tracked for replacement) (disclosed):** Separates exact monomorphic reference variants (`off_abs ~ 0`) from coupled LD; any sharp tolerance creates a boundary at high causal density (`10%`), disclosed in `CLAIM.md`. |
-| `_finemap.py:467`, `_multi.py:168` | `min_purity` | `0.5` | `CLIFF/HEURISTIC` (definition) | Drifted cross-ancestry LD: `0.25` -> `cov/pow = 0.59/0.80`; `0.50` -> `0.56/0.70`; `0.75` -> `0.54/0.35` (`-45 pp` power); OOS power `0.93 -> 0.93 -> 0.86`. | **ACCEPTED (OPEN — tracked for replacement) (convention):** Standard `susieR` `min_abs_corr = 0.5` definition of a localized credible set. |
-| `_finemap.py:844`, `_multi.py:458` | `lbf_enter` | `0.5` | `CLIFF/HEURISTIC` (mild) | Drifted cross-ancestry LD: `0.25` -> `0.54/0.70`; `0.5` -> `0.56/0.70`; `1.0` -> `0.57/0.65`; `2.0` -> `0.71/0.75`. Matched AUPRC `1.000 -> 0.998`, weak suppressor recall flat (`0.147`). | **ACCEPTED (OPEN — tracked for replacement):** Permissive Phase-1 entry threshold (final inclusion uses `log(1 + m_eff)`). Raising to `2.0` would need full 1000G `K=12` validation. |
-| `_link.py:76` | `gene_len` floor | `1000.0` bp | `CLIFF/HEURISTIC` | Degenerate `start == end == tss` gene (`TINY_TSS`): `1 bp` -> `0.9690`; `250 bp` -> `0.6936`; `1000 bp` -> `0.5627`; `4000 bp` -> `0.4438` vs `1 bp off` -> `SHORT 0.4584` (1-bp step cliff). | **ACCEPTED (OPEN — tracked for replacement) (needs real V2G check):** Setting floor to `d0 = 10_000` removes the literal, but could alter short real genes (`PSRC1` 3.6 kb, `ANGPTL3` 8.8 kb) and requires full 45-locus real V2G re-check. |
-| `_link.py:73-74` | `d0`, TSS decay exponent | `10_000.0`, `1.5` | `CLIFF/HEURISTIC` | Distal coding gene (40 kb): `d0=2.5k -> 40k` moves posterior `0.9867 -> 0.8107`; `decay=0.75 -> 3.0` moves `0.8103 -> 0.9935`. | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Fixed literature-informed V2G distance decay; requires labeled multi-locus cohort for EM. Disclosed in `CLAIM.md` & `METHOD.md`. |
-| `_link.py:80,81,142,153,161,175,179` | V2G channel log-odds | `3.5, 1.2, 2.5, 0.5, 0.6, 2.0, 3.0` | `CLIFF/HEURISTIC` | `coding=1.75 -> 7.0`: `dist_cod` `0.9206 -> 0.9365`; weights directly control relative channel ranking when channels conflict. | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Disclosed fixed literature-informed V2G log-odds weights (no labeled cohort at single-locus call time). |
+| `_coloc.py:67` | `p1` clip `1e-3..0.25` (`p1_per_snp` declared) | `1e-4` (clip `1e-3..0.25`) | `CLIFF/HEURISTIC` | Borderline `z=6, r=0.72` standalone `coloc`: `p1=2.5e-5` -> `H3_FPR=0.76, H1_FPR=0.16`; `1e-4` -> `0.64 / 0.20`; `4e-4` -> `0.32 / 0.20` (`-44 pp`). | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Unidentifiable from `N = 1` pair; matches Wallace `coloc.abf` (`1e-4`). `coloc_batch()` learns `(p0..p4)` via EM. |
+| `_coloc.py:72` | Standalone `p4_base` frac | `0.05` | `CLIFF/HEURISTIC` | Borderline `z=6, r=0.72` standalone `coloc`: `0.01` -> `H3_FPR=0.20, H1_FPR=0.08`; `0.05` -> `0.64 / 0.20`; `0.20` -> `0.84 / 0.56` (`+64 pp`). | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Equivalent to Wallace `p12 = 5e-6` (`0.05 * p1`). `coloc_batch()` eliminates it via EM. |
+| `_coloc.py` *(removed)* | Min positive modes for `rho` | `10` | `CLIFF/HEURISTIC` | Independent pure nulls: `p=9` gives `0%` non-zero `rho_overlap`; `p=10` gives `31%` non-zero (max `0.80`). | **ACCEPTED (OPEN — tracked for replacement):** Minimum rank guard (`p >= 20` is recommended in `CLAIM.md`). |
+| `_coloc.py:629-630` | `coloc_batch` `v_alt` clip (`v_alt1/2` declared) | `64.0` (batch clip `16..1e4`) | `CLIFF/HEURISTIC` (mild) | Borderline `z1=6, z2=2.5` (`H1`, trait 2 `L=0`): `v_alt=16` -> `H1_FPR=0.32`; `64` -> `0.20`; `256` -> `0.20`. | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Non-null probe variance for `L = 0` single-locus calls; `coloc_batch()` uses median active `E[b^2]`. |
+| `_spectral.py:840,1122` | `iso_mask` off-diag tol | `1e-12` | `CLIFF/HEURISTIC` | `p=120, K=12, z~10+N(0,1)`: `eps=0` (`max_off=0`) -> `12` CSs; `eps=1e-15` (`7.68e-14`) -> `12` CSs; `eps=1e-13` (`7.69e-12`) -> **`0` CSs**. | **ACCEPTED (OPEN — tracked for replacement) (disclosed):** Separates exact monomorphic reference variants (`off_abs ~ 0`) from coupled LD; any sharp tolerance creates a boundary at high causal density (`10%`), disclosed in `CLAIM.md`. |
+| `_finemap.py:682`, `_multi.py:168` | `min_purity` | `0.5` | `CLIFF/HEURISTIC` (definition) | Drifted cross-ancestry LD: `0.25` -> `cov/pow = 0.59/0.80`; `0.50` -> `0.56/0.70`; `0.75` -> `0.54/0.35` (`-45 pp` power); OOS power `0.93 -> 0.93 -> 0.86`. | **ACCEPTED (OPEN — tracked for replacement) (convention):** Standard `susieR` `min_abs_corr = 0.5` definition of a localized credible set. |
+| `_finemap.py:1173,1178`, `_multi.py:458` | `lbf_enter` | `0.5` | `CLIFF/HEURISTIC` (mild) | Drifted cross-ancestry LD: `0.25` -> `0.54/0.70`; `0.5` -> `0.56/0.70`; `1.0` -> `0.57/0.65`; `2.0` -> `0.71/0.75`. Matched AUPRC `1.000 -> 0.998`, weak suppressor recall flat (`0.147`). | **ACCEPTED (OPEN — tracked for replacement):** Permissive Phase-1 entry threshold (final inclusion uses `log(1 + m_eff)`). Raising to `2.0` would need full 1000G `K=12` validation. |
+| `_link.py` *(removed)* | `gene_len` floor | `1000.0` bp | `CLIFF/HEURISTIC` | Degenerate `start == end == tss` gene (`TINY_TSS`): `1 bp` -> `0.9690`; `250 bp` -> `0.6936`; `1000 bp` -> `0.5627`; `4000 bp` -> `0.4438` vs `1 bp off` -> `SHORT 0.4584` (1-bp step cliff). | **ACCEPTED (OPEN — tracked for replacement) (needs real V2G check):** Setting floor to `d0 = 10_000` removes the literal, but could alter short real genes (`PSRC1` 3.6 kb, `ANGPTL3` 8.8 kb) and requires full 45-locus real V2G re-check. |
+| `_link.py:74-75` | `d0`, TSS decay exponent | `10_000.0`, `0.75` | `CLIFF/HEURISTIC` | Distal coding gene (40 kb): `d0=2.5k -> 40k` moves posterior `0.9867 -> 0.8107`; `decay=0.75 -> 3.0` moves `0.8103 -> 0.9935`. | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Fixed literature-informed V2G distance decay; requires labeled multi-locus cohort for EM. Disclosed in `CLAIM.md` & `METHOD.md`. |
+| `_link.py:78-79` | V2G channel log-odds | `3.5, 1.2` *(5 other weights eliminated in v0.4.0)* | `CLIFF/HEURISTIC` | `coding=1.75 -> 7.0`: `dist_cod` `0.9206 -> 0.9365`; weights directly control relative channel ranking when channels conflict. | **ACCEPTED (OPEN — tracked for replacement) (irreducible):** Disclosed fixed literature-informed V2G log-odds weights (no labeled cohort at single-locus call time). |
 
 ### C. `HARMLESS_FLAT` Constants (Verified Under Perturbation)
 
@@ -157,38 +159,48 @@ All three disjoint 1,073-case 1000 Genomes GRCh38 suites (`dev_odd`, `blind_even
 | All 3 splits nulls (`900` synthetic, `117` real) | `5/900`, `0/117` | **`5/900`, `0/117`** | `0` |
 | All 3 splits real GWAS recall & V2G Top-1 | unchanged | **unchanged** (`0.929 / 0.933 / 0.688`) | `0.000` |
 
-## v0.3.0 Update (2026-12-20) — Full Typed AST Diff & Reclassified Pre-Existing Cliffs
+## v0.4.0 Update (2026-12-20) — `10` Open Cliffs (`-3` vs `v0.3.1`, `+3` Accepted Declared Priors)
 
-- **Open `CLIFF/HEURISTIC` rows remaining: `12`** (the 10 pre-existing Section B rows above + 2 reclassified pre-existing `v0.2.2` rows below, covering ~28 numeric literals; none are closed as kept — tracked for derived replacement in `v0.4.0`; the `ACCEPTED` tag satisfies automated gate indexing). Exact `v0.2.2 -> v0.3.0` AST literal totals (all numeric constants excluding booleans) are `1,139 -> 1,152` (**net `+13`**, zero new non-trivial constants; `_spectral.py`, `_reference.py`, and `_coloc.py` are byte-for-byte identical to `v0.2.2`).
-- **Type-aware AST numeric literal multiset delta (`src/apsidal/*.py`, keeping `int` vs `float` distinct):**
+- **Open `CLIFF/HEURISTIC` rows remaining: `10`** (down from `13` in `v0.3.1` and `12` in `v0.3.0`; **2 full rows eliminated** [`min_modes=10`, `gene_len=1000`], **3 single-locus `coloc()` defaults accepted as declared priors**, **5 of 7 V2G channel weights eliminated**, arbitrary `css_cur[:4]` refinement cap removed; **`tol_q` remains open as `#9`** and **adaptive sparse `(64, 1.05)` remains open as `#10`** because rank `64` and flatness ratio `1.05` are still operative on decaying sparse spectra). Exact `v0.3.1 -> v0.4.0` typed AST numeric literal totals (all constants excluding booleans across `src/apsidal/*.py`): `1,617 -> 2,101` (**net `+484`**; vs `v0.3.0` `1,152 -> 2,101`).
 
-| File | Type | Literal | Net Delta |
-|---|---|---|---:|
-| `_finemap.py` | `float` | `0.0` | `+1` |
-| `_finemap.py` | `float` | `1e-10` | `+1` |
-| `_multi.py` | `float` | `0.0` | `+5` |
-| `_multi.py` | `int` | `0` | `+3` |
-| `_multi.py` | `float` | `1.0` | `+3` |
+### Eliminated & Accepted Rows (vs `v0.3.1`)
+| Prior Row | Symbol / Value | Disposition in `v0.4.0` |
+|---|---|---|
+| `_coloc.py:78` | `min_modes = 10` | **ELIMINATED:** Replaced by Fisher-`z` James-Stein shrinkage `df = sw - 3` (smooth `p=9 -> p=10`). |
+| `_link.py:76` | `gene_len` floor `1000.0` bp | **ELIMINATED:** Replaced by smooth geometric-mean TSS + body decay `-0.75 * (log1p(d_tss/d0) + log1p(d_body/d0))`. |
+| `_link.py` | 5 V2G weights (`2.5, 2.0, 3.0, 0.5, 0.6`) | **ELIMINATED:** Replaced by Bayes log-odds `-log1p(-p)` / `log1p(...)` (only `3.5, 1.2` coding/exon remain). |
+| `_coloc.py:515-518` | `p1_per_snp=1e-4`, `p12_frac=0.05`, `v_alt1=v_alt2=64.0` | **ACCEPTED DECLARED PRIORS (3):** Exposed as validated optional kwargs on `coloc()` (rejecting bool/str/bytes/NaN) with README sensitivity range (`0.25x/1x/4x`); `coloc_batch()` is recommended. |
 
-### Classification of Added Numerical Guards & Newly Reclassified Open Cliffs
-| Location | Symbol / Literal | Value | Class | Empirical Probe / Perturbation Evidence | Disposition |
-|---|---|---:|---|---|---|
-| `_spectral.py:301, 339` | Nullspace `tol_q` | `1e-4, 1e-5` | `CLIFF/HEURISTIC` | Pre-existing `v0.2.2` hard switch (`q0_bar > tol_q`). On rank-deficient in-sample `K=12` (`n=100`, 40 loci), crossing `5e-5 -> 2e-4` switches active-mode inclusion (`v0.3.0` matches `v0.2.2` identically). | **ACCEPTED (OPEN — row #11):** Priority target for continuous nullspace marginalization in `v0.4.0`. |
-| `_spectral.py:291, 322`, `_finemap.py:666, 942`, `_multi.py:356`, `_reference.py:99` | Indefinite-LD floor multiplier | `4.0` | `CLIFF/HEURISTIC` | Pre-existing `v0.2.2` multiplier in `4.0 * max(0, -lam_min_raw)` (`0.0` on PSD LD). On indefinite banded LD (40 loci, `p=80`, causal-in-CS / mean PIP, 0/40 null FP in all cells): `lam_min=-0.068`: `1x 39/0.874, 2x 39/0.858, 4x 39/0.749, 8x 33/0.433`; `lam_min=-0.433`: `36/0.575, 33/0.397, 27/0.325, 2/0.052`; `lam_min=-0.527`: `27/0.517, 29/0.407, 18/0.284, 0/0.000`. | **ACCEPTED (OPEN — row #12):** Reclassified from Section C; replace with continuous eigenvalue-uncertainty floor in `v0.4.0`. |
-| `_finemap.py:526` | Pooled `q0_bar` floor | `1e-10` | `HARMLESS_FLAT` | Defensive, non-binding positive-variance floor in `_gauss_mle_ll` (`d_full >= 1e-5 * sigma2` already bounds `d_full[null_m]`). | Numerical guard |
+### Exact 10 Remaining Open `CLIFF/HEURISTIC` Rows (`v0.4.0`)
+| # | Location | Symbol / Value | Status / Notes |
+|---:|---|---|---|
+| 1 | `_coloc.py:67` | `p1` clip `1e-3..0.25` | **OPEN (row #1):** Clip on single-locus `p * p1_per_snp`; `p1_per_snp=1e-4` is an accepted declared prior. |
+| 2 | `_coloc.py:629-630` | `coloc_batch` `v_alt` clip `16.0..1e4` | **OPEN (row #2):** Clip on batch median active `E[b^2]`; `v_alt1/2=64.0` are accepted declared priors. |
+| 3 | `_spectral.py:840, 1122` | `iso_mask` tol `1e-12` | **OPEN (row #3):** Off-diagonal partition between isolated and coupled variants (plus `col_v^2` tol `1e-12` in `_prepare_factored_ld`). |
+| 4 | `_finemap.py:682`, `_multi.py:168` | `min_purity = 0.5` | **OPEN (row #4):** Credible-set minimum pairwise `|r|` reporting convention (matches `susieR`; proxy-LD evaluation planned for `v0.5.0`). |
+| 5 | `_finemap.py:1173, 1178`, `_multi.py:458` | `lbf_enter = 0.5` | **OPEN (row #5):** Minimum single-effect log-BF to enter a component (shared by `p >= 2` IBSS and the `p = 1` gate at `:1178`). |
+| 6 | `_link.py:74-75` | `d0 = 10_000.0`, decay `0.75` | **OPEN (row #6):** Geometric-mean distance scale (`0.75 = 1.5 / 2`). |
+| 7 | `_link.py:78-79` | Coding `3.5`, exon `1.2` | **OPEN (row #7):** Remaining 2 V2G log-odds weights after eliminating 5 channel weights. |
+| 8 | `_spectral.py:1298, 1336`, `_finemap.py:962, 1288`, `_multi.py:356`, `_reference.py:100` | Indefinite-LD multiplier `4.0` | **OPEN (row #8):** Pre-existing `4.0 * max(0, -lam_min_raw)` (`0.0` on PSD LD). |
+| 9 | `_spectral.py:1312, 1358` | `tol_q = 1e-10 * max(1.0, q_mean)` | **OPEN (row #9):** Nullspace activation threshold (tightened from `max(1e-4, 1e-5 * q_mean)` in `v0.3.1`; crossing `tol_q` still steps `s` and `sigma^2`, e.g. `sigma^2 1.008 -> 1.616` on rank-deficient 12-signal loci with `max |dPIP| <= 0.005`, `0` CS changes). |
+| 10 | `_spectral.py:915, 931, 936, 945` | Sparse adaptive `k_init = 64` & flatness `1.05` | **OPEN (row #10):** Initial/floor Block-Krylov rank `64` and `1.05` flatness ratio (`flat_tail` and `flat_spectrum` `lam_pos[r_kept // 2] <= 1.05 * lam_min` when not a single tie group, Krylov route `n_cpl > 2,828` only). On flat banded spectra (`p >= 3,600`), the default equals `max_rank=64` (at `p=3,600`, PIP diff vs dense is `0.09 / 0.085 / 0.07 / 0.44 / 0.004` across ranks `32 / 64 / 128 / 256 / 512`; `med/min` is `1.325` at `p=1,000`, `1.072` at `2,000`, `1.042` at `2,600`, and `2 * 1.05 = 2.10` exceeds real-data 1000G `1.86`). Skipped whenever full dense `eigh` is already in hand (`n_cpl <= 2,828` or dense crossover). Overridable via `prepare_spectral_ld(R, max_rank=...)`. Replacing with a PIP-truncation-error rule is queued for `v0.5.0`. |
 
-## v0.3.1 Update (2026-12-20) — Pure Matrix-Free Large-Locus Patch (`13` Open Cliffs)
+### Added `DERIVED`, `HARMLESS_FLAT` & `INFRA/TILE` Constants (`v0.4.0`, swept in `numbers.json`)
+- **`DERIVED`:** `_STUDENT_T3_GAUSS_SCALE = 0.6296619811716412` (16-digit root of `E[4 Z^2 / (3 s* + Z^2)] = 1`, residual `-5.55e-16`); State 4 local LD-mismatch unit background variance `v_bg = 1.0` (standardized `z ~ N(0, I)` LOO residual variance `(P^2)_jj / P_jj^2`; swept `0.5 / 1.0 / 2.0`: `S4 [39,3]/[38,4]/[38,4]`, `S1b [135,11]/[135,11]/[138,12]`, `0/50` `S5c`); `df = sw - 3.0`; `0.999999` (probability clip preventing `-log(0)`).
+- **`HARMLESS_FLAT` (all swept across 6 `dev_odd` families `S1/S1b/S2a/S3/S4/S5c`):**
+  - Hill-2 coupling `K = p_tot` (`_spectral.py:1504`) and `_cap(a0) = x^2 / (1 + x^2)` (`_spectral.py:1532-1536`, smooth modeling choice): `K` swept across `0.25x / 0.5x / 1x / 2x / 4x` of `p_tot` -> **all 5 identical** (`[55,2], [135,11], [27,0], [7,0], [30,4], [0,0]`). Gate `c3_val <= 1e-6` swept `1e-7 / 1e-6 / 1e-5` -> **all 3 identical**.
+  - `_finemap.py:203` `s <= 2e-5 and a_res <= 1e-12` snap: preserves fitted `a_res > 1e-12` at large `p_tot` (verified on `p_tot = 100,000, a0 = 5e-6`: returns `a_res = 0.1906` instead of `0.0`).
+  - `pi_m` upper cap `0.5` (`_finemap.py:481`, swept `0.25 / 0.5 / 0.75`: **identical**); `pi_m` floor `pi_o = 0.002` (swept `0.001 / 0.002 / 0.004`: **identical** to 4 decimals).
+  - Exact-rank sparse stop tolerances `1e-4` and `1e-10` (`0.5x / 2x`: `0.0` change).
+  - `_sparse_ut_matvec` support cutoff `1e-12` (`1e-10 / 1e-12 / 1e-14 / 0.0`: **identical**); Phase-2 prune `lbfs[i] > 1e-6` (`1e-7 / 1e-6 / 1e-5 / 0.0`: **identical**).
+- **`INFRA/TILE`:** `_DENSE_MAX_P = 32768`; `6 * 8 * n_cpl^2` CUDA VRAM guard; `_SPARSE_MEM_SHARE = 0.25`; `_SPARSE_DENSE_EIGH_MAX_BYTES = 64 MB`; `_SER_NATIVE_MIN_P = 4096` and `nt >= 4`; `0.05 / 10.0` (`_spectral.py:1684`, multi-start init bracket for `mom_t2`); depth-3 Block-Krylov (`oversample = 64`, `krylov_tol = 1e-8`, `max_iter = 200`, tie-group trim `1e-6 * scale`).
 
-- **Open `CLIFF/HEURISTIC` rows: `13`** (`12` inherited unchanged from `v0.3.0`, plus **row `#13`** for the new default truncated sparse `max_rank = 64`). Typed AST numeric literal count (`src/apsidal/*.py`, excl. booleans): `1,152 -> 1,617` (**net `+465`**). `_link.py`, `_multi.py`, `_reference.py`, `_native.py`, and `_types.py` are **byte-identical** to `v0.3.0`.
-- **Updated line numbers for shifted pre-existing rows (values unchanged from `v0.3.0`):**
-  - `_coloc.py:44` (`p1`), `:49` (`p4_base`), `:78` (`min_modes = 10`, `if m < 10:`), `:365-366` / `:530-531` (`v_alt` `64.0` / `16.0..1e4`).
-  - `_spectral.py:765, 983` (`iso_mask` `1e-12`), `:1158, 1164, 1210, 1220` (`tol_q`), `:1145, 1188` (`4.0`).
-  - `_finemap.py:616` (`min_purity = 0.5`), `:1103, 1108` (`lbf_enter = 0.5`, incl. `p = 1` gate), `:891, 1216` (`4.0`).
-  - `_multi.py:168, 356, 458`, `_link.py:73-80`, `_reference.py:99` (unchanged).
-- **Row `#13` (NEW):** `_spectral.py:819` — default truncated sparse `max_rank = 64` (**ACCEPTED (OPEN — row #13)**; overridable via `prepare_spectral_ld(R, max_rank=...)` passed directly to `finemap()` / `coloc()`).
-- **Added `INFRA/TILE` constants (`v0.3.1`):** `_DENSE_MAX_P = 32768` (pre-copy dense guard), `6 * 8 * n_cpl^2` (CUDA VRAM guard), depth-3 thick-restart Block-Krylov `_subspace_eigh` (`oversample = 64`, `tol = 1e-8`, `max_iter = 200`, tie-group trim tol `1e-6 * scale`, rank-filter `1e-12 * gmax`), `1e-6` (`LinearOperator` 3-probe symmetry tol).
-
-### New Numerical Clamp Guard Exemption (`v0.3.1`)
+### New Numerical Clamp Guard Exemptions (`v0.4.0`)
 | Location | Symbol | Value | Class | Evidence | Disposition |
 |---|---|---:|---|---|---|
-| `_finemap.py:259` | `s_floor` | `0.001` | `DERIVED` | Pre-existing `1/(1 - s)` denominator guard carried into implicit-nullspace branch (`1e-3`). | **EXEMPT / ACCEPTED** |
+| `_finemap.py:208` | `s_floor` | `1e-05` | `DERIVED` | Pre-existing float64 lower bound `max(s, 1e-5)` when `has_null` is active. | **EXEMPT / ACCEPTED** |
+| `_finemap.py:310` | `s2_floor` | `0.001` | `DERIVED` | Pre-existing `1/(1 - s)` denominator guard (`1e-3`). | **EXEMPT / ACCEPTED** |
+| `_finemap.py:481` | `pi_m` bounds | `0.002` | `HARMLESS_FLAT` | Reuses existing `pi_o = 0.002` floor and `0.5` majority cap (`0.25/0.5/0.75` and `0.001/0.002/0.004` identical). | **EXEMPT / ACCEPTED** |
+| `_link.py:178` | `eqtl_gene_pp` clip | `0.999999` | `DERIVED` | IEEE-754 probability clip preventing `-log1p(-1.0) = +inf`. | **EXEMPT / ACCEPTED** |
+| `_link.py:179` | `eqtl_snp_pp` clip | `0.999999` | `DERIVED` | IEEE-754 probability clip preventing `-log1p(-1.0) = +inf`. | **EXEMPT / ACCEPTED** |
+| `_spectral.py:1684` | `t2_b` init bracket | `0.05` | `INFRA/TILE` | Multi-start initialization bracket `[0.05, 10.0]` for `mom_t2`; final MLE is chosen strictly by lower objective. | **EXEMPT / ACCEPTED** |

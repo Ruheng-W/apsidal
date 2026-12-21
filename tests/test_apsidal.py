@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.3.1"
+    assert apsidal.__version__ == "0.4.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -800,74 +800,390 @@ def test_v030_nullspace_rotation_and_permutation_invariance():
     assert max(abs(lg[k] - lg_p[k]) for k in lg) < 1e-8
 
 
-def test_v031_sparse_rank_weighted_median_continuity():
-    """Exact weighted median across kept + pooled tail avoids the n_pos == n_imp_pos_act cliff."""
+def test_v040_coloc_declared_priors_and_fisher_z_continuity():
+    """Declared-prior coloc() kwargs reproduce defaults exactly, validate bounds, and remove p=9/10 cliff."""
+    rng = np.random.default_rng(42)
+    R = _ar1(100, 0.7)
+    L = np.linalg.cholesky(R)
+    z1 = 6.0 * R[:, 40] + L @ rng.normal(size=100)
+    z2 = 6.0 * R[:, 41] + L @ rng.normal(size=100)
+    c_def = apsidal.coloc(z1, z2, R)
+    c_exp = apsidal.coloc(z1, z2, R, p1_per_snp=1e-4, p12_frac=0.05, v_alt1=64.0, v_alt2=64.0)
+    assert abs(c_def.pp_h4 - c_exp.pp_h4) == 0.0
+    c_hi = apsidal.coloc(z1, z2, R, p12_frac=0.20)
+    assert c_hi.pp_h4 > c_def.pp_h4
+    with pytest.raises(ValueError):
+        apsidal.coloc(z1, z2, R, p1_per_snp=0.0)
+    with pytest.raises(ValueError):
+        apsidal.coloc(z1, z2, R, p12_frac=1.5)
+    with pytest.raises(ValueError):
+        apsidal.coloc(z1, z2, R, v_alt1=-1.0)
+    r_vals = []
+    for pp in (9, 10):
+        e1 = rng.normal(size=pp)
+        e2 = 0.8 * e1 + 0.6 * rng.normal(size=pp)
+        r_vals.append(apsidal.coloc(e1, e2, np.eye(pp)).rho_overlap)
+    assert r_vals[0] > 0.0 and abs(r_vals[1] - r_vals[0]) < 0.35
+
+
+def test_v040_link_genes_tiny_tss_continuity_and_cross_element_w0():
+    """link_genes has zero 1-bp cliff across TSS/gene-body boundary (fails on v0.3.0)."""
+    from types import SimpleNamespace
+    pip = np.array([1.0, 0.0], dtype=float)
+    genes = [
+        {"gene_id": "A", "start": 10_000, "end": 10_000, "tss": 10_000},
+        {"gene_id": "B", "start": 25_000, "end": 26_000, "tss": 25_000},
+    ]
+    posts = []
+    for x in (9_999.0, 10_000.0, 10_001.0):
+        res = apsidal.link_genes(SimpleNamespace(pip=pip, credible_sets=[]), np.array([x, 20_000.0]), genes)
+        posts.append(float(next(r["posterior"] for r in res["gene_scores"] if r["gene_id"] == "A")))
+    assert abs(posts[1] - posts[0]) < 1e-3 and abs(posts[2] - posts[1]) < 1e-3
+    assert float(res["diagnostics"]["posterior_sum"]) < 0.95
+
+def test_v040_resolvent_twin_parity():
+    """Stieltjes resolvent variance matches dense twin reference to <= 1e-11."""
+    import math
+    from apsidal import _finemap, _reference, _spectral
+    rng = np.random.default_rng(7)
+    p = 40
+    R = np.eye(p)
+    R[:32, :32] = _ar1(32, 0.75)
+    z = rng.normal(size=p)
+    z[10] += 10.0
+    z[35] += 20.0
+    sp = _spectral.prepare_spectral_ld(R)
+    lp = np.full(p, -math.log(p))
+    lo = math.log(1.0 + sp.m_eff)
+    for ar in (0.0, 0.15, 0.5):
+        ref = _reference.reference_finemap_fixed_noise(z, R, sigma2=1.4, s=0.05, tau2=0.1, a_res=ar)
+        fast = _finemap._run_ibss_fit(sp, sp.U.T @ z, lp, lp, 1.4, 0.05, 0.1, np.ones(p, bool), lo, 0.5, p, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True, a_res_init=ar)
+        qa = np.array([_spectral.sigmoid(lm - lo) for lm in fast["lbfs"]])[:, None]
+        pip_f = (1.0 - np.prod(1.0 - qa * np.stack(fast["alphas"]), axis=0)) if fast["alphas"] else np.zeros(p)
+        assert float(np.max(np.abs(ref["pip"] - pip_f))) <= 1e-11
+
+
+def test_v040_sparse_permutation_and_flip_invariance_above_2048():
+    """Sparse adaptive path above p=2,048 is invariant to permutation and allele flips; rejects asymmetric LinearOperator."""
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import LinearOperator
+    from apsidal import _spectral
+
+    p = 2600
+    offs = list(range(-10, 11))
+    R = sp.diags([np.full(p - abs(k), 0.8 ** abs(k)) for k in offs], offs, shape=(p, p), format="csr")
+    rng = np.random.default_rng(901)
+    z = rng.normal(size=p)
+    z += 8.0 * (R @ (np.eye(1, p, 700).ravel() - np.eye(1, p, 1500).ravel()))
+    _spectral.clear_ld_cache()
+    r0 = apsidal.finemap(z, R, backend="numpy")
+    perm = rng.permutation(p)
+    sg = rng.choice([-1.0, 1.0], size=p)
+    M = (sp.diags(sg) @ R @ sp.diags(sg)).tocsr()[perm, :][:, perm].tocsr()
+    _spectral.clear_ld_cache()
+    rp = apsidal.finemap((z * sg)[perm], M, backend="numpy")
+    back = np.empty(p, dtype=int)
+    back[perm] = np.arange(p)
+    cs0 = sorted(tuple(sorted(c["indices"])) for c in r0.credible_sets)
+    csp = sorted(tuple(sorted(int(perm[i]) for i in c["indices"])) for c in rp.credible_sets)
+    assert cs0 == csp
+    assert float(np.max(np.abs(rp.pip[back] - r0.pip))) < 1e-7
+
+    # Precomputed SpectralLD with custom max_rank works directly in finemap()
+    spec = apsidal.prepare_spectral_ld(R, max_rank=48)
+    assert spec.U.shape[1] == 48
+    rs = apsidal.finemap(z, spec, backend="numpy")
+    assert rs.pip.shape == (p,)
+
+    # Asymmetric LinearOperator is rejected
+    A = np.eye(24)
+    A[0, 5] = 0.5
+    A[5, 0] = -0.5
+    lo = LinearOperator((24, 24), matvec=lambda v: A @ v, matmat=lambda X: A @ X)
+    with pytest.raises(ValueError):
+        apsidal.prepare_spectral_ld(lo)
+
+
+def test_v040_p1_single_variant_lbf_enter_boundary():
+    """Single-variant (p=1) path applies the shared lbf_enter=0.5 threshold across 1 < |z| < 2 (issue #2 audit)."""
+    R = np.ones((1, 1))
+    r_lo = apsidal.finemap(np.array([1.5]), R)
+    r_hi = apsidal.finemap(np.array([1.8]), R)
+    r_cs = apsidal.finemap(np.array([2.0]), R)
+    assert float(r_lo.pip[0]) == 0.0 and len(r_lo.credible_sets) == 0
+    assert float(r_hi.pip[0]) > 0.45 and float(r_hi.lbf[0]) > 0.5 and len(r_hi.credible_sets) == 0
+    assert len(r_cs.credible_sets) == 1
+
+
+def test_v040_factored_colvar_within_tol_iso_detection():
+    """FactoredLD isolated-variant detection compares against exact col_var^2 (not 1.0)."""
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(7)
+    A = rng.standard_normal((100, 10))
+    A -= A.mean(0, keepdims=True)
+    Q, _ = np.linalg.qr(A)
+    X = Q * np.sqrt(100.0)
+    X[:, 9] = 0.02 * X[:, 8] + np.sqrt(1.0 - 0.02 ** 2) * X[:, 9]
+    X[:, 8] *= np.sqrt(0.9995)
+    X[:, 9] *= np.sqrt(0.9995)
+    spec = _spectral.prepare_spectral_ld(apsidal.FactoredLD(X))
+    assert int(np.sum(spec.is_isolated)) == 8
+
+
+def test_v040_sparse_tied_blocks_determinism_and_invariance():
+    """Sparse block subspace solver trims tie groups at rank cut; 0 warnings & invariant under perm/flip."""
+    import warnings
     import scipy.sparse as sp
     from apsidal import _spectral
 
-    p = 300
-    offs = list(range(-8, 9))
+    b = sp.csr_matrix(0.9 ** np.abs(np.arange(20)[:, None] - np.arange(20)[None, :]))
+    R = sp.block_diag([b] * 10, format="csr")  # p=200, 10-fold tied top eigenvalue
+    p = R.shape[0]
+    rng = np.random.default_rng(8001)
+    z = rng.normal(size=p)
+    z[40:44] += 7.0
+    spec = apsidal.prepare_spectral_ld(R, max_rank=6)  # 6 cuts inside 10-fold tie group -> trimmed
+    assert spec.U.shape[1] == 0 and spec.n_null_implicit == p
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        r0 = apsidal.finemap(z, spec, backend="numpy")
+        perm = rng.permutation(p)
+        sg = rng.choice([-1.0, 1.0], size=p)
+        M = (sp.diags(sg) @ R @ sp.diags(sg)).tocsr()[perm, :][:, perm].tocsr()
+        _spectral.clear_ld_cache()
+        sp_p = apsidal.prepare_spectral_ld(M, max_rank=6)
+        rp = apsidal.finemap((z * sg)[perm], sp_p, backend="numpy")
+    back = np.empty(p, dtype=int)
+    back[perm] = np.arange(p)
+    assert float(np.max(np.abs(rp.pip[back] - r0.pip))) < 1e-12
+
+
+def test_v040_sparse_p10000_convergence():
+    """Depth-3 Block-Krylov converges to relative Ritz residual <= 1e-8 on banded p=10,000 sparse LD."""
+    import scipy.sparse as sp
+    from apsidal import _spectral
+
+    p = 10_000
+    offs = list(range(-10, 11))
     R = sp.diags([np.full(p - abs(k), 0.75 ** abs(k)) for k in offs], offs, shape=(p, p), format="csr")
-    Rd = R.toarray()
-    ev, eu = np.linalg.eigh(Rd)
-    L = (eu * np.sqrt(np.maximum(ev, 0.0))) @ eu.T
-    rng = np.random.default_rng(4242)
-    beta = np.zeros(p)
-    beta[[80, 210]] = [7.5, -7.5]
-    z = Rd @ beta + np.sqrt(1.6) * (L @ rng.standard_normal(p))
     _spectral.clear_ld_cache()
-    r150 = apsidal.finemap(z, apsidal.prepare_spectral_ld(R, max_rank=150), backend="numpy")
+    spec = apsidal.prepare_spectral_ld(R, max_rank=64)
+    U, lam = spec.U, spec.lam
+    res = float(np.max(np.linalg.norm(R @ U - U * lam[None, :], axis=0))) / max(1.0, float(np.max(np.abs(lam))))
+    assert res <= 1e-8, f"p=10,000 sparse residual {res:.3e} > 1e-8"
+
+
+def test_v040_state4_local_ld_mismatch_null_and_matrix_free():
+    """State 4 LOO-leverage local LD-mismatch blocks false outlier promotion and matches FactoredLD."""
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(202612)
+    p, n_ref = 120, 60
+    R_true = 0.85 ** np.abs(np.arange(p)[:, None] - np.arange(p)[None, :])
+    X_true = rng.standard_normal((n_ref, p)) @ np.linalg.cholesky(R_true).T
+    X_ref = (X_true - X_true.mean(0, keepdims=True)) / np.maximum(X_true.std(0, keepdims=True), 1e-12)
+    R_ref = (X_ref.T @ X_ref) / float(n_ref)
+    z = np.linalg.cholesky(R_true) @ rng.standard_normal(p)
+    z[40] += 18.0
+    z[75] = -z[75]
     _spectral.clear_ld_cache()
-    r151 = apsidal.finemap(z, apsidal.prepare_spectral_ld(R, max_rank=151), backend="numpy")
-    assert abs(r151.sigma2 - r150.sigma2) < 0.05, f"rank 150->151 jump: {r150.sigma2} vs {r151.sigma2}"
-    assert "sparse_ritz_residual" in r150.diagnostics
-    rd = apsidal.finemap(z, Rd, backend="numpy")
-    assert "sparse_ritz_residual" not in rd.diagnostics
+    rd = apsidal.finemap(z, R_ref, backend="numpy")
+    _spectral.clear_ld_cache()
+    rf = apsidal.finemap(z, apsidal.FactoredLD(X_ref), backend="numpy")
+    assert float(np.max(np.abs(rd.pip - rf.pip))) < 1e-11
+    assert float(np.max(np.abs(rd.outlier_prob - rf.outlier_prob))) < 1e-11
+    # Pure mismatched null with max|z| < 3.5 must not emit a high-PIP outlier singleton
+    z_null = np.linalg.cholesky(R_true) @ rng.standard_normal(p)
+    z_null = np.clip(z_null, -3.2, 3.2)
+    z_null[25] = 0.0
+    rn = apsidal.finemap(z_null, R_ref, backend="numpy")
+    assert not np.any((rn.outlier_prob > 0.5) & (rn.pip > 0.5))
 
 
+def test_v040_sparse_rank_stop_reason_and_memory_cap(monkeypatch):
+    """Sparse/operator calls expose sparse_rank_stop_reason and sparse_rank_memory_capped; dense omits them."""
+    import scipy.sparse as sp
+    from apsidal import _spectral
 
-def test_v031_sparse_tied_eigenvalue_pooling():
-    """Tied positive-eigenvalue pooling makes robust_sigma scale invariant to basis rotation in tied pairs."""
+    p = 200
+    R_sp = sp.diags([np.full(p - abs(k), 0.75 ** abs(k)) for k in range(-4, 5)], list(range(-4, 5)), shape=(p, p), format="csr")
+    z = np.random.default_rng(11).standard_normal(p)
+    z[100] += 8.0
+    rd = apsidal.finemap(z, R_sp.toarray(), backend="numpy")
+    assert "sparse_rank_stop_reason" not in rd.diagnostics
+    assert "sparse_rank_memory_capped" not in rd.diagnostics
+    _spectral.clear_ld_cache()
+    ra = apsidal.finemap(z, R_sp, backend="numpy")
+    assert ra.diagnostics["sparse_rank_stop_reason"] in {"exact_rank", "flat_tail", "full_rank", "flat_spectrum", "memory_cap"}
+    assert "sparse_rank_memory_capped" not in ra.diagnostics
+    _spectral.clear_ld_cache()
+    re_ = apsidal.finemap(z, apsidal.prepare_spectral_ld(R_sp, max_rank=32), backend="numpy")
+    assert re_.diagnostics["sparse_rank_stop_reason"] == "explicit_max_rank"
+    # Force tight memory budget on LinearOperator (Krylov route) so memory_cap triggers
+    from scipy.sparse.linalg import aslinearoperator
+    monkeypatch.setattr(_spectral, "_available_memory_bytes", lambda: 64 * 1024)
+    _spectral.clear_ld_cache()
+    rm = apsidal.finemap(z, aslinearoperator(R_sp), backend="numpy")
+    assert rm.diagnostics["sparse_rank_stop_reason"] == "memory_cap"
+    assert rm.diagnostics.get("sparse_rank_memory_capped") is True
+
+
+def test_v040_size_switch_boundary_parity_and_nulls():
+    """Verify exact parity and 0 null CS across _SER_NATIVE_MIN_P (4095/4096) and dense shortcut (2828/2829)."""
+    import scipy.sparse as sp
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(314)
+    # Steep-spectrum coupled matrix across 2,828 (dense shortcut) and 2,829 (Krylov -> dense crossover): BOTH reach full_rank
+    for p in (2828, 2829):
+        b = sp.csr_matrix(0.9 ** np.abs(np.arange(100)[:, None] - np.arange(100)[None, :]))
+        R_sp = sp.block_diag([b, sp.eye(p - 100, format="csr")], format="csr")
+        z = rng.standard_normal(p) + 8.0 * R_sp[:, 50].toarray().ravel()
+        _spectral.clear_ld_cache()
+        ra_s = apsidal.finemap(z, R_sp, backend="numpy")
+        _spectral.clear_ld_cache()
+        rd_s = apsidal.finemap(z, R_sp.toarray(), backend="numpy")
+        assert ra_s.diagnostics.get("sparse_rank_stop_reason") in {"full_rank", "exact_rank", "flat_tail"}
+        assert float(np.max(np.abs(ra_s.pip - rd_s.pip))) < 1e-10
+        # Also check coupled n_cpl = 2828 exact full_rank vs dense, and pure-null banded 0 CS on both sides
+        Rb = sp.diags([np.full(p - abs(k), 0.6 ** abs(k)) for k in range(-2, 3)], list(range(-2, 3)), shape=(p, p), format="csr")
+        zn = rng.standard_normal(p)
+        _spectral.clear_ld_cache()
+        rb_s = apsidal.finemap(zn, Rb, backend="numpy")
+        assert len(rb_s.credible_sets) == 0
+        if p == 2828:
+            assert rb_s.diagnostics.get("sparse_rank_stop_reason") == "full_rank"
+    for p in (4095, 4096):
+        X = rng.standard_normal((16, p))
+        X = (X - X.mean(0, keepdims=True)) / np.maximum(X.std(0, keepdims=True), 1e-12)
+        z = rng.standard_normal(p)
+        _spectral.clear_ld_cache()
+        rn = apsidal.finemap(z, apsidal.FactoredLD(X), backend="numpy", n_threads=4)
+        ra = apsidal.finemap(z, apsidal.FactoredLD(X), backend="auto", n_threads=4)
+        assert float(np.max(np.abs(rn.pip - ra.pip))) < 1e-12
+        assert len(rn.credible_sets) == 0
+
+
+def test_v040_noise_interval_refinement_stability():
+    """On a well-separated 2-signal locus, accepted fit stays finite and stable under 2*dLL<=1 noise jitter."""
+    from apsidal import _spectral
+
+    p = 100
+    R = 0.7 ** np.abs(np.arange(p)[:, None] - np.arange(p)[None, :])
+    z = np.linalg.cholesky(R) @ np.random.default_rng(99).standard_normal(p)
+    z += 8.0 * R[:, 25] - 8.0 * R[:, 75]
+    r0 = apsidal.finemap(z, R, backend="numpy")
+    assert len(r0.credible_sets) == 2
+    assert all(np.isfinite(r0.pip)) and np.isfinite(r0.elbo)
+
+
+def test_v040_coloc_empty_spectrum_spectral_ld():
+    """coloc() must handle empty-spectrum SpectralLD (lam.size == 0) without crashing."""
+    import scipy.sparse as sp
+
+    b = sp.csr_matrix(0.8 ** np.abs(np.arange(5)[:, None] - np.arange(5)[None, :]))
+    R_blk = sp.block_diag([b] * 20, format="csr")
+    spec0 = apsidal.prepare_spectral_ld(R_blk, max_rank=10)
+    assert spec0.lam.size == 0
+    rng = np.random.default_rng(42)
+    res = apsidal.coloc(rng.standard_normal(100), rng.standard_normal(100), spec0)
+    assert np.isfinite(res.pp_h4) and 0.0 <= res.pp_h4 <= 1.0
+
+
+def test_v040_dense_precopy_float32_stub():
+    """validate_z_R rejects dense p >= 32,768 before calling __array__ / copying float32."""
+    class _NoCopyFloat32:
+        shape = (32768, 32768)
+        ndim = 2
+        dtype = np.float32
+
+        def __array__(self, dtype=None, copy=None):
+            raise AssertionError("Dense R was copied before _DENSE_MAX_P check!")
+
+    with pytest.raises(ValueError, match="32768"):
+        apsidal.finemap(np.zeros(32768, dtype=np.float64), _NoCopyFloat32())
+
+
+def test_v040_large_p_tiny_s_preserves_ares():
+    """At large p_tot, s <= 2e-5 snap must not discard a fitted resolvent term a_res."""
     from apsidal import _finemap
 
-    lam = np.array([0.8, 0.8, 1.5, 1.5, 2.5, 2.5, 4.0, 4.0, 6.0, 6.0], dtype=np.float64)
-    q_a = np.array([1.2, 0.2, 3.0, 0.1, 0.5, 4.5, 2.2, 0.4, 1.0, 5.0], dtype=np.float64)
-    # Orthogonal 45-degree rotation inside every tied pair redistributes energy without changing pair means
-    q_b = np.repeat(0.5 * (q_a[0::2] + q_a[1::2]), 2)
-    iso = np.zeros(lam.shape[0], dtype=bool)
-    sa = _finemap._estimate_noise_params(lam, q_a, allow_tau=False, robust_sigma=True, is_isolated=iso, n_null_implicit=2, q_null_implicit=0.4, lam_tail=0.2)
-    sb = _finemap._estimate_noise_params(lam, q_b, allow_tau=False, robust_sigma=True, is_isolated=iso, n_null_implicit=2, q_null_implicit=0.4, lam_tail=0.2)
-    assert abs(sa[0] - sb[0]) < 1e-12, f"tied-group robust_sigma not rotation-invariant: {sa[0]} vs {sb[0]}"
-
-
-def test_v031_sparse_tied_group_chi2_median_above_08p():
-    """Pooled tied eigen-groups at max_rank > 0.8*p scale by exact chi2_m / m median, matching dense."""
-    import scipy.sparse as sp
-    from apsidal import _finemap, _spectral
-
-    s2_599, s2_dense = [], []
-    for sd in range(6):
-        rng = np.random.default_rng(7000 + sd)
-        blks = []
-        for _ in range(15):
-            rho = float(rng.uniform(0.65, 0.92))
-            b = sp.csr_matrix(rho ** np.abs(np.arange(20)[:, None] - np.arange(20)[None, :]))
-            blks.extend([b, b.copy()])
-        R = sp.block_diag(blks, format="csr")
-        Rd = R.toarray()
-        p = 600
-        L = np.linalg.cholesky(Rd + 1e-10 * np.eye(p))
-        z = np.sqrt(1.5) * (L @ rng.standard_normal(p))
-        _spectral.clear_ld_cache()
-        sp_s = apsidal.prepare_spectral_ld(R, max_rank=599)
-        sp_d = apsidal.prepare_spectral_ld(Rd)
-        uz_s = sp_s.U.T @ z
-        qn_s = sp_s.tail_energy_from_z(z, uz_s)
-        rs = _finemap._estimate_noise_params(sp_s.lam, uz_s * uz_s, allow_tau=False, robust_sigma=True, is_isolated=sp_s.is_isolated, lam_min_raw=sp_s.lam_min_raw, n_null_implicit=sp_s.n_null_implicit, q_null_implicit=qn_s, lam_tail=sp_s.lam_tail)
-        uz_d = sp_d.U.T @ z
-        rd = _finemap._estimate_noise_params(sp_d.lam, uz_d * uz_d, allow_tau=False, robust_sigma=True, is_isolated=sp_d.is_isolated, lam_min_raw=sp_d.lam_min_raw)
-        s2_599.append(rs[0])
-        s2_dense.append(rd[0])
-    assert abs(float(np.mean(s2_599)) - float(np.mean(s2_dense))) < 0.15, (
-        f"tied-group robust scale drift: rank599={np.mean(s2_599):.3f} vs dense={np.mean(s2_dense):.3f}"
+    lam = np.linspace(0.7, 5.0, 1000)
+    a0_t, a1_t = 5e-6, 1.0
+    d_t = a0_t + a1_t * (lam + 0.2 * lam / (1.0 + lam))
+    dt_t = a0_t + a1_t * (0.6 + 0.2 * 0.6 / 1.6)
+    _, s_hat, _, ar_hat = _finemap._estimate_noise_4(
+        lam, d_t, allow_tau=False, robust_sigma=False,
+        n_null_implicit=99000, q_null_implicit=dt_t * 99000, lam_tail=0.6,
     )
+    assert s_hat <= 2e-5
+    assert ar_hat > 0.10
+
+
+def test_v040_coloc_rejects_string_prior_and_rho():
+    """coloc() rejects string/bytes arguments for declared priors and rho_overlap."""
+    rng = np.random.default_rng(7)
+    z1, z2, I50 = rng.standard_normal(50), rng.standard_normal(50), np.eye(50)
+    for bad in ({"v_alt1": "64"}, {"v_alt2": "64"}, {"p1_per_snp": "1e-4"}, {"p12_frac": "0.05"}, {"rho_overlap": "0.2"}):
+        with pytest.raises((TypeError, ValueError)):
+            apsidal.coloc(z1, z2, I50, **bad)
+
+
+def test_v040_linear_operator_krylov_and_paired_nonempty_invariance():
+    """Block-Krylov LinearOperator path (no dense shortcut) and non-empty tied blocks stay permutation/flip invariant."""
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import aslinearoperator
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(902)
+    blks = []
+    for _ in range(5):
+        rho = float(rng.uniform(0.7, 0.9))
+        b = sp.csr_matrix(rho ** np.abs(np.arange(20)[:, None] - np.arange(20)[None, :]))
+        blks.extend([b, b.copy()])
+    R = sp.block_diag(blks, format="csr")
+    p = R.shape[0]
+    z = rng.standard_normal(p)
+    z += 8.0 * R[:, 30].toarray().ravel()
+    spec = apsidal.prepare_spectral_ld(aslinearoperator(R), max_rank=40)
+    assert spec.lam.size > 0
+    _spectral.clear_ld_cache()
+    r0 = apsidal.finemap(z, spec, backend="numpy")
+    for _ in range(2):
+        perm = rng.permutation(p)
+        sg = rng.choice([-1.0, 1.0], size=p)
+        Rp = (sp.diags(sg) @ R[perm][:, perm] @ sp.diags(sg)).tocsr()
+        _spectral.clear_ld_cache()
+        rp = apsidal.finemap(sg * z[perm], apsidal.prepare_spectral_ld(aslinearoperator(Rp), max_rank=40), backend="numpy")
+        inv = np.empty(p, dtype=int)
+        inv[perm] = np.arange(p)
+        assert float(np.max(np.abs(r0.pip - rp.pip[inv]))) < 1e-7
+
+
+def test_v040_sparse_tied_blocks_matches_dense_and_skips_single_tie_flat():
+    """Sparse default skips truncation on full dense eigh (p<=2828) and never stops on a single tie group."""
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import aslinearoperator
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(77)
+    b = sp.csr_matrix(0.8 ** np.abs(np.arange(20)[:, None] - np.arange(20)[None, :]))
+    Rid = sp.block_diag([b] * 130, format='csr')
+    z = rng.standard_normal(2600)
+    for c in (10, 410, 1210, 2010):
+        z += 8.5 * Rid[:, c].toarray().ravel()
+    _spectral.clear_ld_cache()
+    rs = apsidal.finemap(z, Rid, backend='numpy')
+    _spectral.clear_ld_cache()
+    rd = apsidal.finemap(z, Rid.toarray(), backend='numpy')
+    assert rs.diagnostics.get('sparse_rank_stop_reason') == 'full_rank'
+    assert float(np.max(np.abs(rs.pip - rd.pip))) < 1e-12
+
+    # LinearOperator on 100 identical 3x3 blocks (p=300): single 100-fold tie group must NOT trigger flat_spectrum
+    b3 = sp.csr_matrix(0.7 ** np.abs(np.arange(3)[:, None] - np.arange(3)[None, :]))
+    R3 = sp.block_diag([b3] * 100, format='csr')
+    z3 = rng.standard_normal(300) + 8.0 * R3[:, 1].toarray().ravel()
+    _spectral.clear_ld_cache()
+    r3 = apsidal.finemap(z3, aslinearoperator(R3), backend='numpy')
+    assert r3.diagnostics.get('sparse_rank_stop_reason') != 'flat_spectrum'

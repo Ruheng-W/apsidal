@@ -31,7 +31,7 @@ from ._types import ColocResult, FineMapResult
 def _validate_rho(rho_overlap: float | None) -> float | None:
     if rho_overlap is None:
         return None
-    if isinstance(rho_overlap, bool):
+    if isinstance(rho_overlap, (bool, str, bytes)):
         raise ValueError("rho_overlap must be finite and in (-1, 1)")
     rv = float(rho_overlap)
     if not math.isfinite(rv) or abs(rv) >= 1.0:
@@ -39,14 +39,37 @@ def _validate_rho(rho_overlap: float | None) -> float | None:
     return rv
 
 
-# Bounded symmetric single-locus default prior (used only when no batch EM is supplied)
-def _default_locus_priors(p: int, n_pairs: int = 1) -> dict[str, float]:
-    p1 = float(np.clip(p * 1e-4, 1e-3, 0.25))
+def _validate_open_unit(val: float, name: str) -> float:
+    if isinstance(val, (bool, str, bytes)):
+        raise ValueError(f"{name} must be finite and in (0, 1)")
+    fv = float(val)
+    if not math.isfinite(fv) or fv <= 0.0 or fv >= 1.0:
+        raise ValueError(f"{name} must be finite and in (0, 1), got {val!r}")
+    return fv
+
+
+def _validate_pos_finite(val: float, name: str) -> float:
+    if isinstance(val, (bool, str, bytes)):
+        raise ValueError(f"{name} must be finite and > 0")
+    fv = float(val)
+    if not math.isfinite(fv) or fv <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+    return fv
+
+
+# Bounded symmetric single-locus declared prior (used only when no batch EM is supplied)
+def _default_locus_priors(
+    p: int,
+    n_pairs: int = 1,
+    p1_per_snp: float = 1e-4,
+    p12_frac: float = 0.05,
+) -> dict[str, float]:
+    p1 = float(np.clip(p * p1_per_snp, 1e-3, 0.25))
     p2 = p1
     p3 = p1 * p2
     # Divide standalone per-pair H4 prior by number of tested component pairs (L1 * L2)
     # so locus-level prior probability that some pair shares a causal variant stays constant.
-    p4_base = 0.05 * p1
+    p4_base = p12_frac * p1
     p4 = p4_base / float(max(1, n_pairs))
     p0 = max(1e-6, 1.0 - p1 - p2 - p3 - p4)
     tot = p0 + p1 + p2 + p3 + p4
@@ -65,7 +88,8 @@ def _estimate_rho_overlap(
     For residuals r_t = (R_true - R_ref) b_t + e_t, signal-coupled LD-mismatch power scales
     with wm_{tk} * eb_t, where wm_{tk} = clip((sigma2_t * s_t) / d_{tk}, 0, 1) is the isotropic
     mismatch fraction and eb_t = E[||b_t||^2] / sigma2_t is the dimensionless posterior signal
-    energy (0 on nulls; invariant under z -> c * z). Uses odd symmetrized signed van der Waerden
+    energy (0 on nulls; invariant under z -> c * z) plus a self-stopping greedy residual SER
+    probe on each trait's post-fit residual projected onto range(R_psd). Uses odd symmetrized signed van der Waerden
     normal scores so the estimate is invariant to eigenvector sign flips and allele recoding,
     with smooth mode weights 1 / (1 + wm_{tk} * eb_t) and conservative global attenuation
     1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
@@ -75,15 +99,17 @@ def _estimate_rho_overlap(
         return 0.0
     pos = lam > 1e-6 * max(1.0, float(np.max(lam)))
     m = int(np.sum(pos))
-    if m < 10:
+    if m <= 3:
         return 0.0
 
     r1 = z1 - spec.rmatvec(fit1.beta_mean)
     r2 = z2 - spec.rmatvec(fit2.beta_mean)
     s2_1, s_1 = max(1e-12, fit1.sigma2), fit1.s_mismatch
     s2_2, s_2 = max(1e-12, fit2.sigma2), fit2.s_mismatch
-    d1 = spectral_variance(lam, s2_1, s_1, fit1.tau2_inf)
-    d2 = spectral_variance(lam, s2_2, s_2, fit2.tau2_inf)
+    ar_1 = float(fit1.diagnostics.get("a_res", 0.0)) if getattr(fit1, "diagnostics", None) else 0.0
+    ar_2 = float(fit2.diagnostics.get("a_res", 0.0)) if getattr(fit2, "diagnostics", None) else 0.0
+    d1 = spectral_variance(lam, s2_1, s_1, fit1.tau2_inf, a_res=ar_1)
+    d2 = spectral_variance(lam, s2_2, s_2, fit2.tau2_inf, a_res=ar_2)
 
     u1 = (U.T @ r1)[pos] / np.sqrt(d1[pos])
     u2 = (U.T @ r2)[pos] / np.sqrt(d2[pos])
@@ -96,25 +122,58 @@ def _estimate_rho_overlap(
 
     lp_unif = np.full(z1.shape[0], -math.log(z1.shape[0]), dtype=np.float64)
 
-    def _signal_energy(r_v: np.ndarray, fit: FineMapResult, s2_v: float) -> float:
-        # Branch-free dimensionless signal energy: fitted posterior E[||b||^2] / sigma^2 plus
-        # a marginal SER probe on the residual r = z - R beta_mean using robust marginal scale
-        # max(sigma^2, median(r^2) / _CHI2_1_MEDIAN) and uniform prior over variants.
-        e_fit = float(np.sum(fit.alpha * fit.mu2)) / s2_v if fit.alpha.shape[0] > 0 else 0.0
-        s2_p = max(s2_v, float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN)
-        a_p = np.full(r_v.shape[0], 1.0 / s2_p, dtype=np.float64)
-        al_p, _, mu2_p, _, lm_p, v_p = _ser_step(a_p, r_v * a_p, lp_unif, use_native=False)
-        if v_p <= 0.0:
-            return e_fit
-        return e_fit + sigmoid(lm_p - lo_p) * float(np.sum(al_p * mu2_p)) / s2_p
+    step_cap = max(1, int(math.ceil(spec.m_eff)))
 
-    eb1 = _signal_energy(r1, fit1, s2_1)
-    eb2 = _signal_energy(r2, fit2, s2_2)
-    wm1 = np.clip((s2_1 * s_1) / d1[pos], 0.0, 1.0)
-    wm2 = np.clip((s2_2 * s_2) / d2[pos], 0.0, 1.0)
+    def _signal_energy(r_v: np.ndarray, fit: FineMapResult, s2_v: float, s_v: float) -> float:
+        # Dimensionless signal energy: PIP-weighted fitted posterior sum(q_l * E[||b_l||^2]) / sigma^2
+        # plus a self-stopping greedy marginal SER probe on residual r = z - R beta_mean using
+        # robust marginal scale max(median(r^2) / _CHI2_1_MEDIAN, sigma^2 * (1 - s)) and uniform prior.
+        if fit.alpha.shape[0] > 0:
+            qa_f = np.array([sigmoid(float(lm) - lo_p) for lm in fit.lbf], dtype=np.float64)[:, None]
+            e_fit = float(np.sum(qa_f * fit.alpha * fit.mu2)) / s2_v
+        else:
+            e_fit = 0.0
+        s2_p = max(1e-12, float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN, s2_v * max(0.0, 1.0 - s_v))
+        # Project residual onto range(R_psd) and require strict Mahalanobis Lyapunov decrease
+        # so indefinite LD matrices cannot diverge exponentially and ker(R) mismatch cannot spin.
+        Up = spec.U[:, pos]
+        lp_pos = lam[pos]
+        u_cur = Up.T @ r_v
+        e_mahal = float(np.sum((u_cur * u_cur) / lp_pos))
+        if not math.isfinite(e_mahal) or e_mahal <= 0.0:
+            return e_fit
+        a_p = np.full(r_v.shape[0], 1.0 / s2_p, dtype=np.float64)
+        e_add = 0.0
+        r_cur = Up @ u_cur
+        for st in range(step_cap):
+            al_p, mu_p, mu2_p, _, lm_p, v_p = _ser_step(a_p, r_cur * a_p, lp_unif, use_native=False)
+            if v_p <= 0.0 or not math.isfinite(lm_p) or (st > 0 and lm_p <= lo_p):
+                break
+            qa = sigmoid(lm_p - lo_p)
+            u_next = u_cur - lp_pos * (Up.T @ (qa * al_p * mu_p))
+            e_next = float(np.sum((u_next * u_next) / lp_pos))
+            if not math.isfinite(e_next) or e_next >= e_mahal * (1.0 - 1e-12):
+                break
+            e_add += qa * float(np.sum(al_p * mu2_p)) / s2_p
+            if lm_p <= lo_p:
+                break
+            u_cur = u_next
+            e_mahal = e_next
+            r_cur = Up @ u_cur
+        return e_fit + e_add
+
+    eb1 = _signal_energy(r1, fit1, s2_1, s_1)
+    eb2 = _signal_energy(r2, fit2, s2_2, s_2)
+    # Exact per-mode sampling-noise variance fraction s2*(1-s)*lam_k / d_{tk} in (0, 1]:
+    # equals 1 under matched LD and smoothly downweights modes inflated by LD mismatch
+    # (s > 0, a_res > 0, or tau2 > 0).
+    f1_k = np.clip((s2_1 * (1.0 - s_1) * lam[pos]) / np.maximum(d1[pos], 1e-12), 0.0, 1.0)
+    f2_k = np.clip((s2_2 * (1.0 - s_2) * lam[pos]) / np.maximum(d2[pos], 1e-12), 0.0, 1.0)
+    wm1 = np.clip(1.0 - f1_k, 0.0, 1.0)
+    wm2 = np.clip(1.0 - f2_k, 0.0, 1.0)
     w = (1.0 / (1.0 + wm1 * eb1)) * (1.0 / (1.0 + wm2 * eb2))
     sw = float(np.sum(w))
-    if sw <= 1e-12:
+    if not math.isfinite(sw) or sw <= 3.0:
         return 0.0
 
     # Symmetrized signed van der Waerden normal scores: odd in u, so q1_k * q2_k is
@@ -125,11 +184,23 @@ def _estimate_rho_overlap(
     den = math.sqrt(max(1e-24, float(np.sum(wn * q1 * q1) * np.sum(wn * q2 * q2))))
     rho_raw = float(np.clip(float(np.sum(wn * q1 * q2)) / den, -0.95, 0.95))
 
-    # Smooth James-Stein positive-part shrinkage times conservative noise-to-total attenuation
-    # 1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
-    fid = 1.0 / math.sqrt((1.0 + float(np.mean(wm1)) * eb1) * (1.0 + float(np.mean(wm2)) * eb2))
-    js = max(0.0, 1.0 - 1.0 / max(sw * rho_raw * rho_raw, 1e-12))
-    return float(np.clip(rho_raw * js * fid, -0.95, 0.95))
+    # Continuous Fisher-z James-Stein positive-part shrinkage (Var(z_F) = 1 / (sw - 3),
+    # smoothly zero for sw <= 3 with no arbitrary mode-count cutoff) times conservative
+    # noise-to-total attenuation accounting for both signal-coupled mismatch and excess
+    # spectral variance.
+    df = sw - 3.0
+    zf = math.atanh(rho_raw)
+    js = max(0.0, 1.0 - 1.0 / max(df * zf * zf, 1e-12))
+    rho_js = math.tanh(zf * js)
+    # Under shared-sample nulls (eb1 = eb2 = 0), Cov(u1_k, u2_k) = rho * (u_k^T R_true u_k)
+    # scales identically with Var(u_tk), so fid = 1 on nulls and attenuates only when
+    # signal-coupled LD mismatch leakage (wm * eb > 0) is present.
+    f1_bar = max(1e-12, float(np.sum(wn * f1_k)))
+    f2_bar = max(1e-12, float(np.sum(wn * f2_k)))
+    r1_m = (1.0 - f1_bar) / f1_bar
+    r2_m = (1.0 - f2_bar) / f2_bar
+    fid = 1.0 / math.sqrt((1.0 + r1_m * eb1) * (1.0 + r2_m * eb2))
+    return float(np.clip(rho_js * fid, -0.95, 0.95))
 
 
 def _pair_lbfs_independent(
@@ -235,7 +306,7 @@ def _pair_lbfs_overlap_marginal(
     if k_top == p:
         idx1 = np.arange(p, dtype=np.int64)
         idx2 = idx1
-        r_blk = (R_sym.R if R_sym.R is not None else R_sym.submatrix(idx1, idx2)) if is_spec_r else R_sym
+        r_blk = R_sym.submatrix(idx1, idx2) if is_spec_r else R_sym
         A12_sub = ((-inv_1m * rho) * r_blk) * (sa1[:, None] * sa2[None, :])
     else:
         idx1 = np.argsort(-(lp1 + lv1), kind="mergesort")[:k_top].astype(np.int64)
@@ -340,13 +411,13 @@ def _extract_conditional_marginal_comps(
             if v_opt > 0.0 and lm > 0.0:
                 comps.append((lv, float(v_opt), r_l, a_l))
             else:
-                vl = max(16.0, float(v_alt))
+                vl = float(v_alt)
                 av = a_l * vl
                 lv_p = 0.5 * (-np.log1p(av) + (r_l * r_l * a_l) * (av / (1.0 + av)))
                 comps.append((lv_p, vl, r_l, a_l))
 
     if not comps:
-        vl = max(16.0, float(v_alt))
+        vl = float(v_alt)
         a0 = np.ones(p, dtype=np.float64)
         lv0 = 0.5 * (-math.log1p(vl) + (zc * zc) * (vl / (1.0 + vl)))
         comps.append((lv0, vl, zc, a0))
@@ -441,15 +512,40 @@ def coloc(
     fit1: FineMapResult | None = None,
     fit2: FineMapResult | None = None,
     rho_overlap: float | None = None,
+    p1_per_snp: float = 1e-4,
+    p12_frac: float = 0.05,
+    v_alt1: float = 64.0,
+    v_alt2: float = 64.0,
     device: str | None = None,
     backend: str | None = None,
     n_threads: int | None = None,
 ) -> ColocResult:
-    """Zero-tuning-knob overlap-adjusted pairwise colocalization."""
+    """Overlap-adjusted empirical-Bayes pairwise colocalization.
+
+    Parameters
+    ----------
+    p1_per_snp : float, default 1e-4
+        Declared single-locus per-SNP prior rate for a trait having an active signal
+        (locus prior ``p1 = p2 = clip(p * p1_per_snp, 1e-3, 0.25)``). Non-identifiable
+        from a single pair (``N = 1``); use :func:`coloc_batch` whenever multiple locus
+        pairs are evaluated so ``(p0..p4, v_alt1, v_alt2)`` are learned directly by EM.
+    p12_frac : float, default 0.05
+        Declared single-locus conditional prior fraction ``p4_base = p12_frac * p1``
+        (divided by the number of tested component pairs). Use :func:`coloc_batch` to
+        estimate the H4 prior empirically across loci.
+    v_alt1, v_alt2 : float, default 64.0
+        Declared fallback alternative slab variances on the z-score scale used only when
+        a trait has no active fine-mapped component (``L = 0``). Prior-free log Bayes
+        factors are always returned in ``result.diagnostics``.
+    """
     device, be, nt = validate_runtime_args(device, backend, n_threads)
     n1 = validate_optional_n(n1, "n1")
     n2 = validate_optional_n(n2, "n2")
     rho_overlap = _validate_rho(rho_overlap)
+    p1_per_snp = _validate_open_unit(p1_per_snp, "p1_per_snp")
+    p12_frac = _validate_open_unit(p12_frac, "p12_frac")
+    v_alt1 = _validate_pos_finite(v_alt1, "v_alt1")
+    v_alt2 = _validate_pos_finite(v_alt2, "v_alt2")
     z1_a, R1_a = validate_z_R(z1, R)
     if R2 is not None:
         z2_a, R2_a = validate_z_R(z2, R2)
@@ -469,9 +565,12 @@ def coloc(
     f2 = fit2 if fit2 is not None else _solve_single_locus(z2_a, R1_a if R2_a is None else R2_a, n=n2, device=device, backend=be, n_threads=nt)
 
     pair_entries, rho = _compute_pair_components(
-        z1_a, z2_a, spec1, spec2, f1, f2, rho_overlap, backend=be, n_threads=n_threads,
+        z1_a, z2_a, spec1, spec2, f1, f2, rho_overlap,
+        v_alt1=v_alt1, v_alt2=v_alt2, backend=be, n_threads=n_threads,
     )
-    priors = _default_locus_priors(p, n_pairs=len(pair_entries))
+    priors = _default_locus_priors(
+        p, n_pairs=len(pair_entries), p1_per_snp=p1_per_snp, p12_frac=p12_frac,
+    )
     lp = np.log(np.array([priors[f"p{k}"] for k in range(5)], dtype=np.float64))
     pp, lbf5, jh4 = _select_best_pair(pair_entries, lp)
     snp_pp = softmax_1d(jh4)

@@ -1,4 +1,4 @@
-"""Tests for APSIDAL matrix-free and factored large-locus spectral solver (v0.3.1)."""
+"""Tests for APSIDAL matrix-free and factored large-locus spectral solver (v0.4.0)."""
 from __future__ import annotations
 
 import resource
@@ -107,7 +107,7 @@ def test_factored_dense_parity_matched_mismatched_and_isolated() -> None:
     rd = finemap(z_m, R_dense, backend="numpy")
     clear_ld_cache()
     rf = finemap(z_m, fld, backend="numpy")
-    assert float(np.max(np.abs(rd.pip - rf.pip))) <= 1e-9
+    assert float(np.max(np.abs(rd.pip - rf.pip))) <= 1e-11
 
     X_true, _ = _make_factored_panel(rng, n_ref, p, n_iso=n_iso)
     X_mix = 0.85 * X + np.sqrt(1.0 - 0.85**2) * X_true
@@ -120,7 +120,7 @@ def test_factored_dense_parity_matched_mismatched_and_isolated() -> None:
     rd_mis = finemap(z_mis, R_dense, backend="numpy")
     clear_ld_cache()
     rf_mis = finemap(z_mis, fld, backend="numpy")
-    assert float(np.max(np.abs(rd_mis.pip - rf_mis.pip))) <= 1e-8
+    assert float(np.max(np.abs(rd_mis.pip - rf_mis.pip))) <= 1e-11
 
     # Coloc parity on FactoredLD
     beta2 = np.zeros(p)
@@ -129,7 +129,7 @@ def test_factored_dense_parity_matched_mismatched_and_isolated() -> None:
     z2_m[iso_idx] = rng.standard_normal(n_iso)
     c_d = coloc(z_m, z2_m, R_dense, backend="numpy")
     c_f = coloc(z_m, z2_m, fld, backend="numpy")
-    assert abs(c_d.pp_h4 - c_f.pp_h4) <= 1e-9
+    assert abs(c_d.pp_h4 - c_f.pp_h4) <= 1e-10
 
 
 def test_sparse_and_linop_finemap_parity() -> None:
@@ -216,95 +216,3 @@ def test_50k_factored_gaussian_null() -> None:
     X = (X - X.mean(0)) / X.std(0)
     res = finemap(rng.standard_normal(50_000), FactoredLD(X))
     assert len(res.credible_sets) == 0 and float(res.pip.max()) < 0.05
-
-
-def test_v031_sparse_permutation_and_flip_invariance_above_2048() -> None:
-    """Sparse Block-Krylov path above p=2048 is permutation- and allele-flip-invariant."""
-    rng = np.random.default_rng(901)
-    p = 2600
-    R_sp = _make_banded_sparse(p=p, bw=10, rho=0.8)
-    R_d = R_sp.toarray()
-    L = np.linalg.cholesky(R_d)
-    beta = np.zeros(p)
-    causal = rng.choice(p, 3, replace=False)
-    beta[causal] = rng.choice([-1.0, 1.0], 3) * rng.uniform(5.5, 7.0, 3)
-    z = R_d @ beta + L @ rng.standard_normal(p)
-
-    clear_ld_cache()
-    r0 = finemap(z, R_sp, backend="numpy")
-    base_cs = sorted(tuple(sorted(int(i) for i in cs["indices"])) for cs in r0.credible_sets)
-
-    for flip in (False, True):
-        perm = rng.permutation(p)
-        sg = rng.choice([-1.0, 1.0], p) if flip else np.ones(p)
-        D = sp.diags(sg)
-        R_p = (D @ R_sp @ D).tocsr()[perm, :][:, perm].tocsr()
-        clear_ld_cache()
-        rp = finemap((z * sg)[perm], R_p, backend="numpy")
-        inv = np.empty(p, dtype=np.int64)
-        inv[perm] = np.arange(p)
-        cs_p = sorted(tuple(sorted(int(perm[i]) for i in cs["indices"])) for cs in rp.credible_sets)
-        assert cs_p == base_cs
-        assert float(np.max(np.abs(rp.pip[inv] - r0.pip))) <= 1e-7
-
-
-def test_v031_factored_colvar_within_tol_iso_detection() -> None:
-    """Orthogonal column with col_var slightly != 1 (within 1e-3 tol) is still detected as isolated."""
-    rng = np.random.default_rng(77)
-    # Build an orthogonal column with mean-square = 1.0 - 5e-4 (within 1e-3 tol)
-    n_ref2, p2 = 120, 60
-    X2, _ = _make_factored_panel(rng, n_ref2, p2, n_iso=0)
-    q_orth, _ = np.linalg.qr(X2[:, :-1], mode="complete")
-    v_orth = q_orth[:, -1]
-    v_orth = v_orth / np.sqrt(np.mean(v_orth * v_orth)) * np.sqrt(1.0 - 5e-4)
-    X2[:, -1] = v_orth
-
-    clear_ld_cache()
-    spec = prepare_spectral_ld(FactoredLD(X2))
-    iso_modes = np.flatnonzero(spec.is_isolated)
-    assert iso_modes.size == 1
-    assert abs(float(spec.U[-1, iso_modes[0]])) == pytest.approx(1.0, abs=1e-12)
-
-
-def test_v031_sparse_tied_blocks_determinism_and_invariance() -> None:
-    """Identical tied LD blocks (130 x 20) straddling cutoff k=64 stay permutation- and flip-invariant."""
-    rng = np.random.default_rng(8001)
-    p = 2600
-    m, rho = 20, 0.9
-    idx = np.arange(m)
-    blk = sp.csr_matrix(rho ** np.abs(idx[:, None] - idx[None, :]))
-    R_sp = sp.block_diag([blk] * (p // m), format="csr")
-    R_d = R_sp.toarray()
-    L = np.linalg.cholesky(R_d + 1e-10 * np.eye(p))
-
-    beta = np.zeros(p)
-    c_idx = rng.choice(p, 3, replace=False)
-    beta[c_idx] = rng.choice([-1.0, 1.0], 3) * rng.uniform(5.5, 7.0, 3)
-    z = R_d @ beta + L @ rng.standard_normal(p)
-
-    clear_ld_cache()
-    spec = prepare_spectral_ld(R_sp)
-    assert spec.lam.size == 0  # entire leading tie group cleanly trimmed
-    r0 = finemap(z, R_sp, backend="numpy")
-    base_cs = sorted(tuple(sorted(int(i) for i in cs["indices"])) for cs in r0.credible_sets)
-
-    perm = rng.permutation(p)
-    sg = rng.choice([-1.0, 1.0], p)
-    D = sp.diags(sg)
-    R_p = (D @ R_sp @ D).tocsr()[perm, :][:, perm].tocsr()
-    clear_ld_cache()
-    rp = finemap((z * sg)[perm], R_p, backend="numpy")
-    inv = np.empty(p, dtype=np.int64)
-    inv[perm] = np.arange(p)
-    cs_p = sorted(tuple(sorted(int(perm[i]) for i in cs["indices"])) for cs in rp.credible_sets)
-    assert cs_p == base_cs
-    assert float(np.max(np.abs(rp.pip[inv] - r0.pip))) <= 1e-12
-
-
-def test_v031_sparse_10k_convergence() -> None:
-    """Banded sparse LD at p=10,000 converges to Ritz residual <= 1e-8."""
-    R_sp = _make_banded_sparse(p=10_000, bw=10, rho=0.75)
-    clear_ld_cache()
-    spec = prepare_spectral_ld(R_sp)
-    assert spec.lam.size == 64
-    assert spec.ritz_residual <= 1e-8
