@@ -79,15 +79,22 @@ def link_genes(
     d_body = np.maximum(0.0, np.maximum(g_start[:, None] - pos[None, :], pos[None, :] - g_end[:, None]))
     in_body = d_body == 0.0
     d0 = 10_000.0
-    log_dist = -0.75 * (np.log1p(d_tss / d0) + np.log1p(d_body / d0))
+    decay = 0.75
+    log_dist = -decay * (np.log1p(d_tss / d0) + np.log1p(d_body / d0))
 
     # 2. Coding and exonic variant-in-gene-body evidence (empirical biological priors)
     log_coding = np.where(in_body & coding_arr[None, :], 3.5, 0.0)
     log_exon = np.where(in_body & exon_arr[None, :] & (~coding_arr[None, :]), 1.2, 0.0)
 
-    # 3. eQTL colocalization evidence (take max pp_h4 * snp_pp_h4 / pp_h4 across tissues)
+    # Extract credible sets up front for CS-level eQTL colocalization and attribution
+    css = list(getattr(finemap_result, "credible_sets", []) or [])
+    cs_idx_list = [np.asarray(cs["indices"], dtype=np.int64) for cs in css]
+    nonempty_cs_idx = [idx for idx in cs_idx_list if idx.size > 0]
+
+    # 3. eQTL colocalization evidence (exact CS-level P(H4 on CS_c) = sum_{k in CS_c} pp_h4 * snp_pp_h4[k],
+    #    falling back to gene-level pp_h4 when snp_pp_h4 is absent or no CS is called; no double-counting)
     eqtl_gene_pp = np.zeros(G, dtype=np.float64)
-    eqtl_snp_pp = np.zeros((G, p), dtype=np.float64)
+    eqtl_var_pp = np.zeros((G, p), dtype=np.float64)
     if eqtl_coloc:
         for item in eqtl_coloc:
             gid = _strip_gene_version(item.get("gene_id", ""))
@@ -106,11 +113,20 @@ def link_genes(
             if pp4 > eqtl_gene_pp[gi]:
                 eqtl_gene_pp[gi] = pp4
             sp = item.get("snp_pp_h4")
+            used_snp = False
             if sp is not None:
                 sp_raw = np.asarray(sp, dtype=np.float64)
                 if sp_raw.shape == (p,):
                     sp_arr = np.where(np.isfinite(sp_raw), np.clip(sp_raw, 0.0, 1.0), 0.0)
-                    eqtl_snp_pp[gi] = np.maximum(eqtl_snp_pp[gi], pp4 * sp_arr)
+                    var_pp = pp4 * sp_arr
+                    if nonempty_cs_idx:
+                        eqtl_var_pp[gi] = np.maximum(eqtl_var_pp[gi], var_pp)
+                        for idx in nonempty_cs_idx:
+                            cs_pp = min(pp4, math.fsum(var_pp[idx].tolist()))
+                            eqtl_var_pp[gi, idx] = np.maximum(eqtl_var_pp[gi, idx], cs_pp)
+                        used_snp = True
+            if not used_snp and pp4 > 0.0:
+                eqtl_var_pp[gi] = np.maximum(eqtl_var_pp[gi], pp4)
 
     # 4. Chromatin accessibility-to-gene links (INTAGLIO format)
     log_intaglio = np.zeros((G, p), dtype=np.float64)
@@ -206,11 +222,8 @@ def link_genes(
                         log_de[gi] = max(log_de[gi], math.log1p(prob_de))
 
     # Combine per-variant gene posterior P(g | variant j is causal)
-    # Zero-tuning eQTL colocalization log(1 + odds) = -log(1 - pp_h4) - log(1 - snp_pp_h4)
-    log_eqtl_var = (
-        -np.log1p(-np.clip(eqtl_gene_pp[:, None], 0.0, 0.999999))  # C3_DERIVED: avoids -log(0) at p=1
-        - np.log1p(-np.clip(eqtl_snp_pp, 0.0, 0.999999))  # C3_DERIVED: avoids -log(0) at p=1
-    )
+    # Zero-tuning eQTL colocalization log(1 + odds) = -log(1 - q_eqtl)
+    log_eqtl_var = -np.log1p(-np.clip(eqtl_var_pp, 0.0, 0.999999))  # C3_DERIVED: avoids -log(0) at p=1
     logits_gj = (
         log_dist
         + log_coding
@@ -221,24 +234,23 @@ def link_genes(
         + log_de[:, None]
     )
     # Include empirical-Bayes unmapped/non-regulatory background state g = 0
-    # with prior distance weight equal to the locus mean distance weight so
-    # sum_g P(g | j) < 1 and cross-element activity magnitude is preserved.
+    # with sublinear tempered mean contact weight mean(w**decay) so gene-desert
+    # false positives are damped while preserving sum_g P(g | j) < 1 and
+    # cross-element activity scaling with reuses decay = 0.75 (second functional role; swept separately in C3_CONSTANT_AUDIT.md).
     if p > 0:
-        w0 = np.mean(np.exp(log_dist), axis=0, keepdims=True)
+        w0 = np.mean(np.sort(np.exp(decay * log_dist), axis=0), axis=0, keepdims=True)
         log_w0 = np.log(np.maximum(w0, 1e-300))
         mx = np.maximum(np.max(logits_gj, axis=0, keepdims=True), log_w0)
         ex = np.exp(logits_gj - mx)
-        denom = np.sum(ex, axis=0, keepdims=True) + np.exp(log_w0 - mx)
+        denom = np.sum(np.sort(ex, axis=0), axis=0, keepdims=True) + np.exp(log_w0 - mx)
         p_g_given_j = ex / np.maximum(denom, 1e-12)
     else:
         p_g_given_j = np.zeros((G, 0), dtype=np.float64)
 
     # Per-CS attribution
-    css = list(getattr(finemap_result, "credible_sets", []) or [])
     cs_attributions: list[dict[str, Any]] = []
     alpha = np.asarray(getattr(finemap_result, "alpha", np.zeros((0, p))), dtype=np.float64)
-    for cs_i, cs in enumerate(css):
-        idx = np.asarray(cs["indices"], dtype=np.int64)
+    for cs_i, (cs, idx) in enumerate(zip(css, cs_idx_list)):
         if idx.size == 0:
             continue
         comp = int(cs.get("component", -1))
@@ -251,7 +263,7 @@ def link_genes(
             w_j = np.full(len(idx), 1.0 / len(idx))
         else:
             w_j = w_j / w_sum
-        p_g_cs = p_g_given_j[:, idx] @ w_j
+        p_g_cs = np.sum(p_g_given_j[:, idx] * w_j[None, :], axis=1)
         cs_attributions.append({
             "cs_index": int(cs_i),
             "component": comp,
@@ -260,20 +272,18 @@ def link_genes(
             "top_posterior": float(np.max(p_g_cs)),
         })
 
-    # Locus-level normalized gene posterior weighted by PIP (sums to <= 1.0)
+    # Locus-level gene posterior via exact law of total probability over mutually exclusive
+    # variants within a credible set, normalized by max(1.0, pip_sum) when multiple signals exist.
     pip_sum = float(np.sum(pip))
     if pip_sum > 1e-12:
-        raw_g = (p_g_given_j @ pip) / pip_sum
-        # Also softly scale by probability of at least one causal variant in locus
-        p_any = float(1.0 - np.prod(1.0 - pip))
-        post_g = raw_g * p_any
-        log_ev_g = (logits_gj @ pip) / pip_sum
+        post_g = np.sum(p_g_given_j * pip[None, :], axis=1) / max(1.0, pip_sum)
+        log_ev_g = np.sum(logits_gj * pip[None, :], axis=1) / pip_sum
     else:
         post_g = np.zeros(G, dtype=np.float64)
         log_ev_g = np.zeros(G, dtype=np.float64)
 
     # Normalize safely to guarantee sum <= 1.0
-    tot = float(np.sum(post_g))
+    tot = math.fsum(post_g.tolist())
     if tot > 1.0:
         post_g = post_g / tot
 

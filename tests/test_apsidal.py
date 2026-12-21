@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.4.1"
+    assert apsidal.__version__ == "0.5.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -1414,3 +1414,392 @@ def test_v041_u3_elbo_no_collapse_on_rounded_z():
     for dec in (4, 3, 2):
         r = apsidal.finemap(np.round(z_true, dec), fl, backend="numpy")
         assert np.isfinite(r.elbo) and r.elbo > 0.0, (dec, r.elbo, r.s_mismatch)
+
+def test_v050_coloc_p2048_to_2049_continuity_and_tiled_sparse_exactness():
+    """Exact tiled and sparse H3 accumulation eliminates the p=2048->2049 cliff (< 1e-6 jump)."""
+    from dataclasses import replace
+    from scipy.sparse import diags, eye as speye
+    from apsidal._coloc import _default_locus_priors, _pair_lbfs_overlap_marginal
+    from apsidal._spectral import logsumexp_1d, softmax_1d
+
+    # 1. Exact repro of the old k_top=512 cliff at p=2048 -> 2049 (was ~0.20 -> ~0.80, now < 1e-6)
+    p48_pp = p49_pp = 0.0
+    for p in (2048, 2049):
+        z = np.zeros(p, dtype=np.float64)
+        z[:2048] = 5.0
+        lp = np.full(p, -math.log(p), dtype=np.float64)
+        # Direct tiled dense path
+        lbf_d, _ = _pair_lbfs_overlap_marginal(
+            np.eye(p), z, z, np.ones(p), np.ones(p), 64.0, 64.0, 0.005, lp, lp, backend="numpy"
+        )
+        pr = _default_locus_priors(p, n_pairs=1.0)
+        pp_d = float(softmax_1d(np.log([pr[f"p{k}"] for k in range(5)]) + lbf_d)[4])
+        # Public API sparse path (exact O(p + nnz) decomposition)
+        Rs = speye(p, format="csr")
+        f0 = replace(apsidal.finemap(np.zeros(p), Rs, n_threads=1), sigma2=1.0, s_mismatch=0.0)
+        cr_s = apsidal.coloc(z, z, Rs, rho_overlap=0.005, fit1=f0, fit2=f0, n_threads=1)
+        assert abs(pp_d - cr_s.pp_h4) < 1e-12
+        if p == 2048:
+            p48_pp = pp_d
+        else:
+            p49_pp = pp_d
+    assert 0.15 < p48_pp < 0.30
+    assert abs(p49_pp - p48_pp) < 1e-6
+
+    # 2. Exact parity (< 1e-12) between tiled dense, sparse, and brute-force full p x p at p=650
+    rng = np.random.default_rng(2049)
+    p6 = 650
+    R_sp = diags([0.6 * np.ones(p6 - 1), np.ones(p6), 0.6 * np.ones(p6 - 1)], [-1, 0, 1], format="csr")
+    R_dn = R_sp.toarray()
+    z1 = rng.standard_normal(p6) * 1.5
+    z2 = 0.5 * z1 + math.sqrt(0.75) * rng.standard_normal(p6) * 1.5
+    z1[50] = 6.0
+    z2[52] = 6.0
+    lp6 = np.full(p6, -math.log(p6), dtype=np.float64)
+    a1 = np.ones(p6, dtype=np.float64)
+    lbf_tiled, _ = _pair_lbfs_overlap_marginal(R_dn, z1, z2, a1, a1, 30.0, 30.0, 0.5, lp6, lp6, backend="numpy")
+    spec_sp = apsidal._spectral.prepare_spectral_ld(R_sp)
+    lbf_sparse, _ = _pair_lbfs_overlap_marginal(spec_sp, z1, z2, a1, a1, 30.0, 30.0, 0.5, lp6, lp6, backend="numpy")
+    # Brute-force reference
+    inv_1m = 1.0 / 0.75
+    c1 = inv_1m * (z1 - 0.5 * z2)
+    c2 = inv_1m * (z2 - 0.5 * z1)
+    m11 = inv_1m * 30.0 + 1.0
+    m12 = (-inv_1m * 0.5 * 30.0) * R_dn
+    det = m11 * m11 - m12 * m12
+    s1v = math.sqrt(30.0) * c1
+    s2v = math.sqrt(30.0) * c2
+    quad = (m11 * s1v[:, None] ** 2 + m11 * s2v[None, :] ** 2 - 2.0 * m12 * s1v[:, None] * s2v[None, :]) / det
+    lv3_bf = 0.5 * (-np.log(det) + quad) + lp6[:, None] + lp6[None, :]
+    np.fill_diagonal(lv3_bf, -np.inf)
+    lbf3_bf = logsumexp_1d(lv3_bf.ravel()) - math.log(1.0 - 1.0 / p6)
+    assert abs(float(lbf_tiled[3]) - lbf3_bf) < 1e-12
+    assert abs(float(lbf_sparse[3]) - lbf3_bf) < 1e-12
+    # Exact trait-swap symmetry on tiled and sparse paths
+    lbf_sw_d, _ = _pair_lbfs_overlap_marginal(R_dn, z2, z1, a1, a1, 30.0, 30.0, 0.5, lp6, lp6, backend="numpy")
+    lbf_sw_s, _ = _pair_lbfs_overlap_marginal(spec_sp, z2, z1, a1, a1, 30.0, 30.0, 0.5, lp6, lp6, backend="numpy")
+    assert abs(float(lbf_tiled[3]) - float(lbf_sw_d[3])) < 1e-12
+    assert abs(float(lbf_sparse[3]) - float(lbf_sw_s[3])) < 1e-12
+
+
+def test_v050_coloc_full_outlier_clean_and_q_weighted_multiplicity():
+    """Full Bayesian outlier repair rejects single-SNP shared spikes (Option 1B), and dead comps do not halve p4."""
+    from dataclasses import replace
+
+    rng = np.random.default_rng(5050)
+    p = 120
+    # True LD has causal SNP 60 weakly tagged; reference LD disagrees at SNP 60 so op > 0.5, fp = 0.0
+    R_ref = _ar1(p, 0.85)
+    z1 = rng.standard_normal(p) * 0.5
+    z2 = rng.standard_normal(p) * 0.5
+    z1[60] = -9.5
+    z2[60] = -9.5
+    cr = apsidal.coloc(z1, z2, R_ref, n_threads=1)
+    assert cr.pp_h4 < 0.05, cr.pp_h4
+
+    # Inactive noise component (lbf = 0.1 << log(1 + m_eff)) must not halve p4 multiplicity
+    L_ref = np.linalg.cholesky(R_ref)
+    zs1 = 9.0 * R_ref[:, 30] + L_ref @ rng.standard_normal(p)
+    zs2 = 9.0 * R_ref[:, 30] + L_ref @ rng.standard_normal(p)
+    f1 = apsidal.finemap(zs1, R_ref, n_threads=1)
+    f2 = apsidal.finemap(zs2, R_ref, n_threads=1)
+    assert f1.alpha.shape[0] == 1
+    f1_dead = replace(
+        f1,
+        alpha=np.vstack([f1.alpha, np.full((1, p), 1.0 / p)]),
+        mu=np.vstack([f1.mu, np.zeros((1, p))]),
+        mu2=np.vstack([f1.mu2, np.zeros((1, p))]),
+        lbf=np.concatenate([f1.lbf, np.array([0.1])]),
+    )
+    c_clean = apsidal.coloc(zs1, zs2, R_ref, fit1=f1, fit2=f2, n_threads=1)
+    c_dead = apsidal.coloc(zs1, zs2, R_ref, fit1=f1_dead, fit2=f2, n_threads=1)
+    assert abs(c_clean.priors["p4"] - c_dead.priors["p4"]) / c_clean.priors["p4"] < 0.05
+    assert abs(c_clean.pp_h4 - c_dead.pp_h4) < 0.01
+
+
+def test_v050_coloc_nonflip_outlier_spike_guard():
+    # Option 1B: full Bayesian flip+outlier repair in _clean_for_coloc keeps 0/10 false PP.H4 > 0.5
+    # on shared single-SNP spikes (same & opposite sign, |z| = 5, 10, 20) and trait-1-on-trait-2 spikes.
+    # Fails on v0.5.0 R1 (cc90cd14) which used flip-only repair (6-10/10 false PP.H4).
+    p = 120
+    R = _ar1(p, 0.9)
+    L = np.linalg.cholesky(R + 1e-12 * np.eye(p))
+    for spike in (5.0, 10.0, 20.0):
+        for sign2 in (1.0, -1.0):
+            fp = 0
+            for sd in range(10):
+                rng = np.random.default_rng(7000 + int(spike * 100) + (0 if sign2 > 0 else 50) + sd)
+                z1 = L @ rng.standard_normal(p)
+                z2 = L @ rng.standard_normal(p)
+                z1[60] += spike
+                z2[60] += sign2 * spike
+                r = apsidal.coloc(z1, z2, R)
+                fp += int(r.pp_h4 > 0.5)
+            assert fp == 0, f"spike={spike} sign2={sign2} fp={fp}/10"
+    # Trait-1-only non-flip spike landing directly on trait 2's causal SNP under H3
+    R80 = _ar1(80, 0.8)
+    L80 = np.linalg.cholesky(R80 + 1e-12 * np.eye(80))
+    fp_on_c2 = 0
+    for sd in range(10):
+        rng = np.random.default_rng(8100 + sd)
+        z1 = L80 @ rng.standard_normal(80) + 10.0 * R80[:, 20]
+        z2 = L80 @ rng.standard_normal(80) + 10.0 * R80[:, 60]
+        z1[60] += 15.0
+        r = apsidal.coloc(z1, z2, R80)
+        fp_on_c2 += int(r.pp_h4 > 0.5)
+    assert fp_on_c2 == 0, f"trait1_on_t2_causal fp={fp_on_c2}/10"
+
+
+def test_v050_coloc_sparse_h3_no_cancellation():
+    # Exact addition-only tiled H3 eliminates catastrophic cancellation on sparse R (fails on R1 cc90cd14).
+    import scipy.sparse as sp
+    from apsidal._coloc import _pair_lbfs_overlap_marginal
+    from apsidal._spectral import prepare_spectral_ld
+    # Repro 1: end-to-end coloc() 2-SNP block rho=0.90
+    p = 200
+    R = np.eye(p)
+    R[0, 1] = R[1, 0] = 0.98
+    z1 = np.zeros(p)
+    z1[0:2] = [16.0, 15.68]
+    z2 = np.zeros(p)
+    z2[0:2] = [-15.68, -16.0]
+    z2[50] = 11.0
+    rd = apsidal.coloc(z1, z2, R, rho_overlap=0.90)
+    rs = apsidal.coloc(z1, z2, sp.csr_matrix(R), rho_overlap=0.90)
+    assert abs(rd.pp_h3 - rs.pp_h3) < 1e-10 and abs(rd.pp_h4 - rs.pp_h4) < 1e-10
+    assert rs.pp_h3 > 0.999
+    # Repro 2: sparse.eye(200) dominant diagonal pair
+    R2 = np.eye(200)
+    za = np.zeros(200); za[0] = 12.0; za[1] = 2.0
+    zb = np.zeros(200); zb[0] = 12.0; zb[2] = 2.0
+    lp = np.full(200, -np.log(200.0)); a = np.ones(200)
+    l_d, _ = _pair_lbfs_overlap_marginal(R2, za, zb, a, a, 64.0, 64.0, 0.3, lp, lp)
+    l_s, _ = _pair_lbfs_overlap_marginal(prepare_spectral_ld(sp.csr_matrix(R2)), za, zb, a, a, 64.0, 64.0, 0.3, lp, lp)
+    assert abs(l_d[3] - l_s[3]) < 1e-10
+    # Repro 3: banded p=600, z=18, rho=0.3
+    ix = np.arange(600)
+    R3 = 0.8 ** np.abs(ix[:, None] - ix[None, :])
+    R3[np.abs(ix[:, None] - ix[None, :]) > 8] = 0.0
+    rng = np.random.default_rng(1)
+    z1b = rng.standard_normal(600) * 0.1; z2b = rng.standard_normal(600) * 0.1
+    z1b[100] = 18.0; z2b[100] = 18.0; z2b[400] = 10.0
+    lp3 = np.full(600, -np.log(600.0)); a3 = np.ones(600)
+    ld3, _ = _pair_lbfs_overlap_marginal(R3, z1b, z2b, a3, a3, 64.0, 64.0, 0.3, lp3, lp3)
+    ls3, _ = _pair_lbfs_overlap_marginal(prepare_spectral_ld(sp.csr_matrix(R3)), z1b, z2b, a3, a3, 64.0, 64.0, 0.3, lp3, lp3)
+    assert abs(ld3[3] - ls3[3]) < 1e-10
+
+
+def test_v050_reference_parity_rank_deficient_zero_null_energy():
+    # Rank-deficient q_null == 0 with s > 0: removing stale 1e-10 gate in _reference.py fixes 0.225 dPIP mismatch.
+    from apsidal._finemap import _run_ibss_fit
+    from apsidal._reference import reference_finemap_fixed_noise
+    from apsidal._spectral import prepare_spectral_ld
+    rng = np.random.default_rng(3)
+    Xc = rng.standard_normal((40, 80))
+    Xc = (Xc - Xc.mean(0)) / np.maximum(Xc.std(0), 1e-12)
+    R = np.eye(85)
+    R[:80, :80] = (Xc.T @ Xc) / 40.0
+    R = 0.5 * (R + R.T)
+    np.fill_diagonal(R, 1.0)
+    b = np.zeros(85); b[5] = 8.0
+    z = R @ b
+    ref = reference_finemap_fixed_noise(z, R, 2.0, 0.5, 0.0, 0.0)
+    sp_r = prepare_spectral_ld(R)
+    lp_r = np.full(85, -np.log(85.0))
+    am_r = np.ones(sp_r.lam.size, dtype=bool)
+    lpo_r = float(np.log1p(sp_r.m_eff))
+    fit = _run_ibss_fit(sp_r, sp_r.U.T @ z, lp_r, lp_r, 2.0, 0.5, 0.0, am_r, lpo_r, 0.5, 10, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0)
+    qa = 1.0 / (1.0 + np.exp(-np.clip(np.asarray(fit["lbfs"]) - lpo_r, -500.0, 500.0)))
+    pip_f = 1.0 - np.prod(1.0 - qa[:, None] * np.stack(fit["alphas"], axis=0), axis=0) if fit["alphas"] else np.zeros(85)
+    beta_f = np.sum(qa[:, None] * np.stack(fit["alphas"], axis=0) * np.stack(fit["mus"], axis=0), axis=0) if fit["alphas"] else np.zeros(85)
+    assert np.max(np.abs(ref["pip"] - pip_f)) <= 1e-10
+    assert np.max(np.abs(ref["beta_mean"] - beta_f)) <= 1e-9
+
+
+def test_v050_truncated_ld_zero_mismatch_elbo_continuity():
+    # Continuous a_diag & r2_tail remove the +0.2..+7.4 nat ELBO step at s = 0 vs 1e-12 on truncated LD.
+    import scipy.sparse as sp
+    from apsidal._finemap import _run_ibss_fit
+    from apsidal._spectral import prepare_spectral_ld
+    p = 1500
+    ix = np.arange(p)
+    Rb = 0.85 ** np.abs(ix[:, None] - ix[None, :])
+    Rb[np.abs(ix[:, None] - ix[None, :]) > 10] = 0.0
+    spec = prepare_spectral_ld(sp.csr_matrix(Rb), max_rank=200)
+    rng = np.random.default_rng(11)
+    z = rng.standard_normal(p) + 8.0 * Rb[:, 200] + 7.5 * Rb[:, 900]
+    lp_t = np.full(p, -np.log(float(p)))
+    am_t = np.ones(spec.lam.size, dtype=bool)
+    lpo_t = float(np.log1p(spec.m_eff))
+    uz_t = spec.U.T @ z
+    f0 = _run_ibss_fit(spec, uz_t, lp_t, lp_t, 1.0, 0.0, 0.0, am_t, lpo_t, 0.5, 5, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0, tail_active_m=True)
+    f1 = _run_ibss_fit(spec, uz_t, lp_t, lp_t, 1.0, 1e-12, 0.0, am_t, lpo_t, 0.5, 5, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0, tail_active_m=True)
+    assert abs(f0["elbo"] - f1["elbo"]) < 1e-6, abs(f0["elbo"] - f1["elbo"])
+    p0 = 1.0 - np.prod(1.0 - np.stack(f0["alphas"], axis=0), axis=0) if f0["alphas"] else np.zeros(p)
+    p1 = 1.0 - np.prod(1.0 - np.stack(f1["alphas"], axis=0), axis=0) if f1["alphas"] else np.zeros(p)
+    assert np.max(np.abs(p0 - p1)) < 1e-10
+
+def test_v050_link_genes_order_zero_and_coverage():
+    """link_genes is gene-order invariant (0.0 diff), maps pip=0 -> post_g=0.0, and documents coverage behavior."""
+    p = 40
+    R = _ar1(p, 0.85)
+    L = np.linalg.cholesky(R)
+    rng = np.random.default_rng(42)
+    z = L @ rng.standard_normal(p) + 5.5 * R[:, 15]
+    f95 = apsidal.finemap(z, R, coverage=0.95, backend="numpy", n_threads=1)
+    f50 = apsidal.finemap(z, R, coverage=0.50, backend="numpy", n_threads=1)
+    assert float(np.max(np.abs(f95.pip - f50.pip))) == 0.0
+
+    pos = np.arange(p) * 2000 + 100_000
+    genes = [
+        {"gene_id": "ENSG0001", "gene_name": "G1", "tss": 130_000, "start": 125_000, "end": 140_000},
+        {"gene_id": "ENSG0002", "gene_name": "G2", "tss": 160_000, "start": 155_000, "end": 170_000},
+        {"gene_id": "ENSG0003", "gene_name": "G3", "tss": 200_000, "start": 195_000, "end": 210_000},
+    ]
+    sp_h4 = np.zeros(p, dtype=np.float64)
+    sp_h4[13:18] = [0.1, 0.2, 0.4, 0.2, 0.1]
+    eqtl = [{"gene_id": "ENSG0002", "pp_h4": 0.92, "snp_pp_h4": sp_h4}]
+
+    def by_id(lg):
+        return {g["gene_id"]: g["posterior"] for g in lg["gene_scores"]}
+
+    # 1. Exact gene-order permutation invariance (0.0 diff)
+    lg_fwd = apsidal.link_genes(f95, pos, genes, eqtl_coloc=eqtl)
+    lg_rev = apsidal.link_genes(f95, pos, list(reversed(genes)), eqtl_coloc=eqtl)
+    assert max(abs(by_id(lg_fwd)[k] - by_id(lg_rev)[k]) for k in by_id(lg_fwd)) == 0.0
+
+    # 2. pip == 0 -> post_g == 0.0 identically
+    f_zero = apsidal.finemap(np.zeros(p, dtype=np.float64), R, backend="numpy", n_threads=1)
+    lg_zero = apsidal.link_genes(f_zero, pos, genes, eqtl_coloc=eqtl)
+    assert all(g["posterior"] == 0.0 for g in lg_zero["gene_scores"])
+
+    # 3. Without eqtl_coloc, link_genes is strictly coverage-invariant (0.0 diff);
+    #    with snp_pp_h4-based eqtl_coloc, CS-level pooling cs_pp depends on credible_sets coverage.
+    lg95_no = apsidal.link_genes(f95, pos, genes)
+    lg50_no = apsidal.link_genes(f50, pos, genes)
+    assert max(abs(by_id(lg95_no)[k] - by_id(lg50_no)[k]) for k in by_id(lg95_no)) == 0.0
+    lg50_eq = apsidal.link_genes(f50, pos, genes, eqtl_coloc=eqtl)
+    cov_diff_eqtl = max(abs(by_id(lg_fwd)[k] - by_id(lg50_eq)[k]) for k in by_id(lg_fwd))
+    assert cov_diff_eqtl > 0.0 and math.isfinite(cov_diff_eqtl)
+
+
+def test_v050_multi_ancestry_tolq_continuity():
+    """Unconditional ker(R) pooling in _estimate_noise_params eliminates the multi-ancestry tol_q cliff."""
+    from apsidal import _spectral as S
+
+    def _mk_r(n, p, seed):
+        rng = np.random.default_rng(seed)
+        X = rng.standard_normal((n, p))
+        X = (X - X.mean(0)) / X.std(0)
+        return (X.T @ X) / float(n), rng
+
+    for K, seed in ((12, 21203), (12, 33), (12, 5)):
+        R1, rng = _mk_r(100, 300, seed)
+        R2, _ = _mk_r(400, 300, seed + 1000)
+        vals, vecs = np.linalg.eigh(R1)
+        pos = vals > 1e-8
+        Rs = (vecs[:, pos] * np.sqrt(vals[pos])) @ vecs[:, pos].T
+        b = np.zeros(300, dtype=np.float64)
+        b[rng.choice(300, K, replace=False)] = rng.choice([-1.0, 1.0], K) * 5.0
+        Pn = vecs[:, ~pos] @ vecs[:, ~pos].T
+        z1_0 = Rs @ rng.standard_normal(300) + R1 @ b
+        z1_0 = z1_0 - Pn @ z1_0
+        L2 = np.linalg.cholesky(R2 + 1e-9 * np.eye(300))
+        z2 = L2 @ rng.standard_normal(300) + R2 @ b
+        v = Pn @ rng.standard_normal(300)
+        v *= math.sqrt(float(np.sum(~pos))) / float(np.linalg.norm(v))
+
+        # Sweep across the historical tol_q crossing region [1e-6, 3e-5] (where v0.4.1 jumped
+        # sigma2 by 0.055..0.873, s by 1e-5, PIP by 0.042..0.108, and CS count 2 -> 3).
+        eps_grid = (0.0, 1e-6, 1e-5, 1.5e-5, 2.0e-5, 3.0e-5)
+        prev = None
+        for eps in eps_grid:
+            S.clear_ld_cache()
+            r = apsidal.finemap_multi_ancestry([z1_0 + eps * v, z2], [R1, R2], backend="numpy", n_threads=1)
+            if prev is not None:
+                ds2 = abs(r.diagnostics["sigma2_per_ancestry"][0] - prev.diagnostics["sigma2_per_ancestry"][0])
+                ds = abs(r.diagnostics["s_mismatch_per_ancestry"][0] - prev.diagnostics["s_mismatch_per_ancestry"][0])
+                dpip = float(np.max(np.abs(r.pip - prev.pip)))
+                assert ds2 <= 1e-6, (K, seed, eps, ds2)
+                assert ds <= 1e-8, (K, seed, eps, ds)
+                assert dpip <= 1e-6, (K, seed, eps, dpip)
+                assert len(r.credible_sets) == len(prev.credible_sets), (K, seed, eps)
+            prev = r
+
+        # Also verify exact 8e-12 relative-step continuity at the historical initial tol_q value
+        spec1 = S.prepare_spectral_ld(R1)
+        q_mean = float(np.mean((spec1.U.T @ z1_0) ** 2))
+        eps_c = math.sqrt(1e-10 * max(1.0, q_mean))
+        S.clear_ld_cache()
+        ra = apsidal.finemap_multi_ancestry([z1_0 + eps_c * (1.0 - 4e-12) * v, z2], [R1, R2], backend="numpy", n_threads=1)
+        S.clear_ld_cache()
+        rb = apsidal.finemap_multi_ancestry([z1_0 + eps_c * (1.0 + 4e-12) * v, z2], [R1, R2], backend="numpy", n_threads=1)
+        assert abs(ra.diagnostics["sigma2_per_ancestry"][0] - rb.diagnostics["sigma2_per_ancestry"][0]) <= 1e-10
+        assert abs(ra.diagnostics["s_mismatch_per_ancestry"][0] - rb.diagnostics["s_mismatch_per_ancestry"][0]) <= 1e-10
+        assert float(np.max(np.abs(ra.pip - rb.pip))) <= 1e-10
+        assert len(ra.credible_sets) == len(rb.credible_sets)
+
+
+def test_v050_a2b_w6_factored_parity():
+    # FactoredLD vs dense parity under mismatch (s > 0, c0 > 0) with isolated SNPs mixed in.
+    rng = np.random.default_rng(42)
+    X_c = rng.standard_normal((100, 180))
+    X_c = (X_c - X_c.mean(0)) / np.maximum(X_c.std(0), 1e-12)
+    X_aug = np.zeros((105, 185))
+    X_aug[:100, :180] = X_c * np.sqrt(105.0 / 100.0)
+    for j in range(5):
+        X_aug[100 + j, 180 + j] = np.sqrt(105.0)
+    R_d = (X_aug.T @ X_aug) / 105.0
+    R_d = 0.5 * (R_d + R_d.T)
+    np.fill_diagonal(R_d, 1.0)
+    z = rng.standard_normal(185) * 1.2 + 8.0 * R_d[:, 10] + 6.0 * R_d[:, 182]
+    rd = apsidal.finemap(z, R_d, backend="numpy")
+    rf = apsidal.finemap(z, apsidal.FactoredLD(X_aug), backend="numpy")
+    assert rd.s_mismatch > 0.1 and rf.s_mismatch > 0.1
+    assert np.max(np.abs(rd.pip - rf.pip)) <= 1e-12
+    assert np.max(np.abs(rd.beta_mean - rf.beta_mean)) <= 1e-11
+    assert len(rd.credible_sets) == len(rf.credible_sets)
+    from apsidal._finemap import _effective_mean_spectrum
+    assert callable(_effective_mean_spectrum)
+
+
+def test_v050_a2b_w6_c0_zero_when_matched():
+    # When s == 0, _effective_mean_spectrum returns lam_clean identically with c0 == 0.0.
+    from apsidal._finemap import _effective_mean_spectrum
+    from apsidal._spectral import prepare_spectral_ld
+    R = _ar1(80, 0.7)
+    spec = prepare_spectral_ld(R)
+    lc = spec.lam.copy()
+    am = np.ones_like(lc, dtype=bool)
+    lh, lht, c0 = _effective_mean_spectrum(spec, lc, am, False, 1.0, 0.0, 0.05, 0.0, 2.0, 0.5)
+    assert c0 == 0.0 and lht == 0.0 and np.array_equal(lh, lc)
+def test_v050_coloc_background_variance_inflation_calibration():
+    """Background-variance s2_bg discounts inflated coloc noise while preserving uninflated and strong signals."""
+    p = 150
+    R = _ar1(p, 0.90)
+    L = np.linalg.cholesky(R + 1e-12 * np.eye(p))
+    p_inf1 = []
+    p_inf25 = []
+    for sd in range(12):
+        rng = np.random.default_rng(31000 + sd)
+        e1 = L @ rng.standard_normal(p)
+        e2 = L @ rng.standard_normal(p)
+        c1 = apsidal.coloc(e1 + 5.0 * R[:, 40], e2 + 5.0 * R[:, 40], R, backend="numpy", n_threads=1)
+        c25 = apsidal.coloc(
+            math.sqrt(2.5) * e1 + 5.0 * R[:, 40],
+            math.sqrt(2.5) * e2 + 5.0 * R[:, 40],
+            R,
+            backend="numpy",
+            n_threads=1,
+        )
+        p_inf1.append(float(c1.pp_h4))
+        p_inf25.append(float(c25.pp_h4))
+    assert float(np.mean(p_inf1)) > 0.80
+    # Fails on v0.4.1 (and when s2_bg is disabled), where mean PP.H4 at infl=2.5 stays > 0.50.
+    assert float(np.mean(p_inf25)) < 0.35
+    # Strong-signal preservation: z=18 on an uninflated locus preserves PP.H4 > 0.99.
+    rng_s = np.random.default_rng(31999)
+    z1_s = L @ rng_s.standard_normal(p) + 18.0 * R[:, 40]
+    z2_s = L @ rng_s.standard_normal(p) + 18.0 * R[:, 40]
+    cs = apsidal.coloc(z1_s, z2_s, R, backend="numpy", n_threads=1)
+    assert cs.pp_h4 > 0.99

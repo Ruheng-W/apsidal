@@ -16,6 +16,7 @@ from ._finemap import (
 )
 from ._spectral import (
     SpectralLD,
+    _is_sparse_ld,
     logsumexp_1d,
     prepare_spectral_ld,
     sigmoid,
@@ -60,17 +61,17 @@ def _validate_pos_finite(val: float, name: str) -> float:
 # Bounded symmetric single-locus declared prior (used only when no batch EM is supplied)
 def _default_locus_priors(
     p: int,
-    n_pairs: int = 1,
+    n_pairs: float = 1.0,
     p1_per_snp: float = 1e-4,
     p12_frac: float = 0.05,
 ) -> dict[str, float]:
     p1 = float(np.clip(p * p1_per_snp, 1e-3, 0.25))
     p2 = p1
     p3 = p1 * p2
-    # Divide standalone per-pair H4 prior by number of tested component pairs (L1 * L2)
+    # Divide standalone per-pair H4 prior by posterior-expected active component pairs
     # so locus-level prior probability that some pair shares a causal variant stays constant.
     p4_base = p12_frac * p1
-    p4 = p4_base / float(max(1, n_pairs))
+    p4 = p4_base / max(1.0, float(n_pairs))
     p0 = max(1e-6, 1.0 - p1 - p2 - p3 - p4)
     tot = p0 + p1 + p2 + p3 + p4
     return {"p0": p0 / tot, "p1": p1 / tot, "p2": p2 / tot, "p3": p3 / tot, "p4": p4 / tot}
@@ -124,16 +125,16 @@ def _estimate_rho_overlap(
 
     step_cap = max(1, int(math.ceil(spec.m_eff)))
 
-    def _signal_energy(r_v: np.ndarray, fit: FineMapResult, s2_v: float, s_v: float) -> float:
+    def _signal_energy(r_v: np.ndarray, fit: FineMapResult, s2_v: float, s_v: float, ar_v: float) -> float:
         # Dimensionless signal energy: PIP-weighted fitted posterior sum(q_l * E[||b_l||^2]) / sigma^2
         # plus a self-stopping greedy marginal SER probe on residual r = z - R beta_mean using
-        # robust marginal scale max(median(r^2) / _CHI2_1_MEDIAN, sigma^2 * (1 - s)) and uniform prior.
+        # robust scale min(median(r^2), median((U^T r)^2 / lam)) / _CHI2_1_MEDIAN and background
+        # (sigma^2 - a_res) * (1 - s), preventing LD shadows or spectral mismatch from blinding the probe.
         if fit.alpha.shape[0] > 0:
             qa_f = np.array([sigmoid(float(lm) - lo_p) for lm in fit.lbf], dtype=np.float64)[:, None]
             e_fit = float(np.sum(qa_f * fit.alpha * fit.mu2)) / s2_v
         else:
             e_fit = 0.0
-        s2_p = max(1e-12, float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN, s2_v * max(0.0, 1.0 - s_v))
         # Project residual onto range(R_psd) and require strict Mahalanobis Lyapunov decrease
         # so indefinite LD matrices cannot diverge exponentially and ker(R) mismatch cannot spin.
         Up = spec.U[:, pos]
@@ -142,6 +143,9 @@ def _estimate_rho_overlap(
         e_mahal = float(np.sum((u_cur * u_cur) / lp_pos))
         if not math.isfinite(e_mahal) or e_mahal <= 0.0:
             return e_fit
+        snp_med = float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN
+        spec_med = float(np.median((u_cur * u_cur) / lp_pos)) / _CHI2_1_MEDIAN
+        s2_p = max(1e-12, min(snp_med, spec_med), max(0.0, s2_v - ar_v) * max(0.0, 1.0 - s_v))
         a_p = np.full(r_v.shape[0], 1.0 / s2_p, dtype=np.float64)
         e_add = 0.0
         r_cur = Up @ u_cur
@@ -162,8 +166,8 @@ def _estimate_rho_overlap(
             r_cur = Up @ u_cur
         return e_fit + e_add
 
-    eb1 = _signal_energy(r1, fit1, s2_1, s_1)
-    eb2 = _signal_energy(r2, fit2, s2_2, s_2)
+    eb1 = _signal_energy(r1, fit1, s2_1, s_1, ar_1)
+    eb2 = _signal_energy(r2, fit2, s2_2, s_2, ar_2)
     # Exact per-mode sampling-noise variance fraction s2*(1-s)*lam_k / d_{tk} in (0, 1]:
     # equals 1 under matched LD and smoothly downweights modes inflated by LD mismatch
     # (s > 0, a_res > 0, or tau2 > 0).
@@ -300,43 +304,72 @@ def _pair_lbfs_overlap_marginal(
     joint_h4 = lp_h4 + lv4
     lbf4 = logsumexp_1d(joint_h4)
 
-    # Evaluate exact full p x p for p <= 2048; top-512 candidates per trait above 2048
-    k_top = p if p <= 2048 else min(p, 512)
     is_spec_r = isinstance(R_sym, SpectralLD)
-    if k_top == p:
-        idx1 = np.arange(p, dtype=np.int64)
-        idx2 = idx1
-        r_blk = R_sym.submatrix(idx1, idx2) if is_spec_r else R_sym
-        A12_sub = ((-inv_1m * rho) * r_blk) * (sa1[:, None] * sa2[None, :])
-    else:
-        idx1 = np.argsort(-(lp1 + lv1), kind="mergesort")[:k_top].astype(np.int64)
-        idx2 = np.argsort(-(lp2 + lv2), kind="mergesort")[:k_top].astype(np.int64)
-        r_blk = R_sym.submatrix(idx1, idx2) if is_spec_r else R_sym[np.ix_(idx1, idx2)]
-        A12_sub = ((-inv_1m * rho) * r_blk) * (sa1[idx1][:, None] * sa2[idx2][None, :])
 
-    m11 = np.ascontiguousarray(m11_all[idx1], dtype=np.float64)
-    m22 = np.ascontiguousarray(m22_all[idx2], dtype=np.float64)
-    row_lse = None
-    if backend != "numpy":
-        nt = 4 if (n_threads is None and k_top >= 256) else max(1, int(n_threads or 1))
-        row_lse = _native.coloc_h3_rows(
-            m11, m22, s1[idx1], s2[idx2], lp1[idx1], lp2[idx2],
-            A12_sub, idx1, idx2, sqrt_v12, n_threads=nt,
-        )
-    if row_lse is not None:
-        num_h3 = logsumexp_1d(row_lse)
-    else:
+    def _eval_h3_tile(i1: np.ndarray, i2: np.ndarray) -> float:
+        r_blk = R_sym.submatrix(i1, i2) if is_spec_r else R_sym[np.ix_(i1, i2)]
+        A12_sub = ((-inv_1m * rho) * r_blk) * (sa1[i1][:, None] * sa2[i2][None, :])
+        m11 = np.ascontiguousarray(m11_all[i1], dtype=np.float64)
+        m22 = np.ascontiguousarray(m22_all[i2], dtype=np.float64)
+        row_lse = None
+        if backend != "numpy":
+            nt = 4 if (n_threads is None and max(i1.size, i2.size) >= 256) else max(1, int(n_threads or 1))
+            row_lse = _native.coloc_h3_rows(
+                m11, m22, s1[i1], s2[i2], lp1[i1], lp2[i2],
+                A12_sub, i1, i2, sqrt_v12, n_threads=nt,
+            )
+        if row_lse is not None:
+            return logsumexp_1d(row_lse)
         m12_s = A12_sub * sqrt_v12
         m11_s = m11[:, None]
         m22_s = m22[None, :]
         det_sub = np.maximum(m11_s * m22_s - m12_s * m12_s, 1e-12)
-        s1_s = s1[idx1][:, None]
-        s2_s = s2[idx2][None, :]
+        s1_s = s1[i1][:, None]
+        s2_s = s2[i2][None, :]
         quad_sub = (m22_s * s1_s * s1_s + m11_s * s2_s * s2_s - 2.0 * m12_s * s1_s * s2_s) / det_sub
-        lv3_sub = 0.5 * (-np.log(det_sub) + quad_sub) + lp1[idx1][:, None] + lp2[idx2][None, :]
-        same = idx1[:, None] == idx2[None, :]
+        lv3_sub = 0.5 * (-np.log(det_sub) + quad_sub) + lp1[i1][:, None] + lp2[i2][None, :]
+        same = i1[:, None] == i2[None, :]
         lv3_sub = np.where(same, -np.inf, lv3_sub)
-        num_h3 = logsumexp_1d(lv3_sub.ravel())
+        return logsumexp_1d(lv3_sub.ravel())
+
+    if p <= 512:
+        idx_all = np.arange(p, dtype=np.int64)
+        num_h3 = _eval_h3_tile(idx_all, idx_all)
+    else:
+        # Exact tiled H3 accumulation with separable AM-GM upper-bound early stop (< 1 float64 ULP).
+        # Tile size 512 bounds temporary working memory to ~2 MiB while remaining numerically exact for all p.
+        tile = 512
+        abs_rho = abs(rho)
+        b1 = lp1 - 0.5 * np.log(m11_all) + 0.5 * (s1 * s1) / ((1.0 - abs_rho) * m11_all)
+        b2 = lp2 - 0.5 * np.log(m22_all) + 0.5 * (s2 * s2) / ((1.0 - abs_rho) * m22_all)
+        c_ub = -0.5 * math.log(max(1e-12, 1.0 - rho * rho))
+        ord1 = np.argsort(-b1, kind="mergesort").astype(np.int64)
+        ord2 = np.argsort(-b2, kind="mergesort").astype(np.int64)
+        tiles1 = [ord1[i : i + tile] for i in range(0, p, tile)]
+        tiles2 = [ord2[i : i + tile] for i in range(0, p, tile)]
+        u1_t = [logsumexp_1d(b1[t]) for t in tiles1]
+        u2_t = [logsumexp_1d(b2[t]) for t in tiles2]
+        tile_pairs = sorted(
+            ((u1_t[ti] + u2_t[tj] + c_ub, ti, tj) for ti in range(len(tiles1)) for tj in range(len(tiles2))),
+            key=lambda x: (-x[0], min(x[1], x[2]), max(x[1], x[2]), x[1], x[2]),
+        )
+        n_tp = len(tile_pairs)
+        rem_ub = np.empty(n_tp, dtype=np.float64)
+        acc_ub = -np.inf
+        for k in range(n_tp - 1, -1, -1):
+            acc_ub = float(np.logaddexp(acc_ub, tile_pairs[k][0]))
+            rem_ub[k] = acc_ub
+        ulp_margin = -math.log(float(np.finfo(np.float64).eps))
+        tile_lses: list[float] = []
+        running_lse = -np.inf
+        for k, (_, ti, tj) in enumerate(tile_pairs):
+            if k > 0 and math.isfinite(running_lse) and rem_ub[k] < running_lse - ulp_margin:
+                break
+            tl = _eval_h3_tile(tiles1[ti], tiles2[tj])
+            if math.isfinite(tl):
+                tile_lses.append(tl)
+                running_lse = float(np.logaddexp(running_lse, tl))
+        num_h3 = logsumexp_1d(np.asarray(tile_lses, dtype=np.float64)) if tile_lses else -np.inf
 
     pi1 = np.exp(lp1)
     pi2 = np.exp(lp2)
@@ -351,7 +384,7 @@ def _clean_for_coloc(
     use_native: bool,
     n_threads: int,
 ) -> np.ndarray:
-    """Return BMA-repaired z matching finemap (exact z for trivial p <= 1 or all-zero z)."""
+    """Return Bayesian flip- and outlier-repaired z for marginal coloc."""
     if z.shape[0] <= 1 or not np.any(z):
         return z
     uz = spec.U.T @ z
@@ -367,31 +400,57 @@ def _extract_conditional_marginal_comps(
     v_alt: float,
     use_native: bool,
     n_threads: int,
-) -> list[tuple[np.ndarray, float, np.ndarray, np.ndarray]]:
-    """Compute conditional-marginal per-component (lbf_var, V_l, r_l) without inverting R^{-1}.
+) -> tuple[list[tuple[np.ndarray, float, np.ndarray, np.ndarray]], float]:
+    """Compute conditional-marginal per-component (lbf_var, V_l, r_l, a_l) and effective active count.
 
     When L == 1 (or L == 0), r_l = z_clean identically so out-of-sample LD mismatch never
     flattens the marginal single-variant Bayes factor. When L > 1, r_l = z_clean - R b_{-l}
-    isolates each secondary signal cleanly with exact posterior-variance propagation.
+    weights each component by its exact posterior inclusion probability q_l = sigmoid(lbf_l - lo_p)
+    so inactive noise components neither distort conditional residuals nor inflate pair multiplicity.
     """
     p = z.shape[0]
     zc = _clean_for_coloc(z, spec, use_native, n_threads)
 
     L = fit.alpha.shape[0]
     comps: list[tuple[np.ndarray, float, np.ndarray, np.ndarray]] = []
+    n_eff = 1.0
+    # Background marginal noise variance: exclude spectral LD-mismatch residual a_res and
+    # detrend one marginal SER component so an unsubtracted OOS causal shadow cannot masquerade
+    # as global null inflation, while genuinely inflated nulls (c > 1) are calibrated cleanly.
+    ar_fit = float(fit.diagnostics.get("a_res", 0.0)) if getattr(fit, "diagnostics", None) else 0.0
+    s2_nobg = max(1.0, float(fit.sigma2) - ar_fit)
+    if s2_nobg > 1.0 and p > 1:
+        r_bg = zc - spec.rmatvec(fit.beta_mean)
+        al_bg, mu_bg, _, _, lm_bg, v_bg = _ser_step(
+            np.ones(p, dtype=np.float64), r_bg, lp, use_native=use_native, n_threads=n_threads
+        )
+        if v_bg > 0.0 and lm_bg > 0.0:
+            lo_bg = math.log(1.0 + max(1.0, spec.m_eff))
+            r_bg = r_bg - spec.rmatvec(sigmoid(lm_bg - lo_bg) * al_bg * mu_bg)
+        med_bg = float(np.median(r_bg * r_bg)) / _CHI2_1_MEDIAN
+        s2_raw = max(1.0, min(s2_nobg, med_bg))
+        ls_bg = math.log(s2_raw)
+        js_bg = max(0.0, 1.0 - 2.0 / max(max(1.0, spec.m_eff) * ls_bg * ls_bg, 1e-12))
+        s2_bg = math.exp(ls_bg * js_bg)
+    else:
+        s2_bg = 1.0
     if L > 0:
-        b_all = fit.alpha * fit.mu  # (L, p)
+        lo_p = math.log(1.0 + max(1.0, spec.m_eff))
+        ql = np.array([sigmoid(float(lm) - lo_p) for lm in fit.lbf], dtype=np.float64)
+        n_eff = max(1.0, float(np.sum(ql)))
+        q_alpha = ql[:, None] * fit.alpha
+        b_all = q_alpha * fit.mu  # (L, p)
+        am2 = q_alpha * fit.mu2  # (L, p)
         rb_all = spec.rmatmat(b_all.T).T  # (L, p)
         rb_tot = np.sum(rb_all, axis=0)
         if L > 1:
             if spec.R is not None:
                 r_sq = spec.R * spec.R
-                var_comp = np.maximum((r_sq @ (fit.alpha * fit.mu2).T).T - rb_all * rb_all, 0.0)
+                var_comp = np.maximum((r_sq @ am2.T).T - rb_all * rb_all, 0.0)
             else:
-                am2 = fit.alpha * fit.mu2
                 var_comp = np.zeros((L, p), dtype=np.float64)
                 for l_i in range(L):
-                    nz = np.flatnonzero(fit.alpha[l_i] > 1e-12)
+                    nz = np.flatnonzero(q_alpha[l_i] > 1e-12)
                     if nz.size > 0:
                         cols = spec.columns(nz)
                         e2 = (cols * cols) @ am2[l_i, nz]
@@ -404,9 +463,9 @@ def _extract_conditional_marginal_comps(
         for l in range(L):
             r_l = zc - (rb_tot - rb_all[l])
             if var_tot is not None and var_comp is not None:
-                a_l = 1.0 / (1.0 + np.maximum(var_tot - var_comp[l], 0.0))
+                a_l = 1.0 / (s2_bg + np.maximum(var_tot - var_comp[l], 0.0))
             else:
-                a_l = np.ones(p, dtype=np.float64)
+                a_l = np.full(p, 1.0 / s2_bg, dtype=np.float64)
             _, _, _, lv, lm, v_opt = _ser_step(a_l, r_l * a_l, lp, use_native=use_native, n_threads=n_threads)
             if v_opt > 0.0 and lm > 0.0:
                 comps.append((lv, float(v_opt), r_l, a_l))
@@ -418,11 +477,12 @@ def _extract_conditional_marginal_comps(
 
     if not comps:
         vl = float(v_alt)
-        a0 = np.ones(p, dtype=np.float64)
-        lv0 = 0.5 * (-math.log1p(vl) + (zc * zc) * (vl / (1.0 + vl)))
+        a0 = np.full(p, 1.0 / s2_bg, dtype=np.float64)
+        av0 = a0 * vl
+        lv0 = 0.5 * (-np.log1p(av0) + (zc * zc * a0) * (av0 / (1.0 + av0)))
         comps.append((lv0, vl, zc, a0))
 
-    return comps
+    return comps, n_eff
 
 
 def _compute_pair_components(
@@ -437,7 +497,7 @@ def _compute_pair_components(
     v_alt2: float = 64.0,
     backend: str | None = None,
     n_threads: int | None = None,
-) -> tuple[list[tuple[np.ndarray, np.ndarray]], float]:
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], float, float]:
     """Compute list of (lbf_5vec, joint_log_snp_h4) across all active component pairs (l, m)."""
     same_ld = spec2 is None
     if not same_ld:
@@ -454,8 +514,8 @@ def _compute_pair_components(
     lp1 = np.log(np.maximum(fit1.prior_weights, 1e-300))
     lp2 = np.log(np.maximum(fit2.prior_weights, 1e-300))
 
-    c1_list = _extract_conditional_marginal_comps(z1, spec1, fit1, lp1, v_alt1, use_native, nt_ser)
-    c2_list = _extract_conditional_marginal_comps(z2, spec1 if same_ld else spec2, fit2, lp2, v_alt2, use_native, nt_ser)
+    c1_list, n1_eff = _extract_conditional_marginal_comps(z1, spec1, fit1, lp1, v_alt1, use_native, nt_ser)
+    c2_list, n2_eff = _extract_conditional_marginal_comps(z2, spec1 if same_ld else spec2, fit2, lp2, v_alt2, use_native, nt_ser)
 
     use_overlap = same_ld and abs(rho) > 1e-3
     pair_entries: list[tuple[np.ndarray, np.ndarray]] = []
@@ -469,7 +529,7 @@ def _compute_pair_components(
             else:
                 lbf5, jh4 = _pair_lbfs_independent(lv1, lv2, lp1, lp2)
             pair_entries.append((lbf5, jh4))
-    return pair_entries, rho
+    return pair_entries, rho, n1_eff * n2_eff
 
 
 def _select_best_pair(
@@ -564,12 +624,12 @@ def coloc(
     f1 = fit1 if fit1 is not None else _solve_single_locus(z1_a, R1_a, n=n1, device=device, backend=be, n_threads=nt)
     f2 = fit2 if fit2 is not None else _solve_single_locus(z2_a, R1_a if R2_a is None else R2_a, n=n2, device=device, backend=be, n_threads=nt)
 
-    pair_entries, rho = _compute_pair_components(
+    pair_entries, rho, n_eff_pairs = _compute_pair_components(
         z1_a, z2_a, spec1, spec2, f1, f2, rho_overlap,
         v_alt1=v_alt1, v_alt2=v_alt2, backend=be, n_threads=n_threads,
     )
     priors = _default_locus_priors(
-        p, n_pairs=len(pair_entries), p1_per_snp=p1_per_snp, p12_frac=p12_frac,
+        p, n_pairs=n_eff_pairs, p1_per_snp=p1_per_snp, p12_frac=p12_frac,
     )
     lp = np.log(np.array([priors[f"p{k}"] for k in range(5)], dtype=np.float64))
     pp, lbf5, jh4 = _select_best_pair(pair_entries, lp)
@@ -635,7 +695,7 @@ def coloc_batch(
     for z1_a, z2_a, R1_a, R2_a, f1, f2, rho_ov in prepared:
         spec1 = prepare_spectral_ld(R1_a, device=device)
         spec2 = prepare_spectral_ld(R2_a, device=device) if R2_a is not None else None
-        entries, rho = _compute_pair_components(
+        entries, rho, _ = _compute_pair_components(
             z1_a, z2_a, spec1, spec2, f1, f2, rho_ov, v_alt1=v_alt1, v_alt2=v_alt2,
             backend=be, n_threads=n_threads,
         )

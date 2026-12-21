@@ -274,12 +274,24 @@ class SpectralLD:
             return self.U @ (uz * inv_d)
         return self.U @ (uz * (inv_d - inv_d_tail)) + inv_d_tail * z_vec
 
-    def a_diag(self, lam_clean: np.ndarray, inv_d: np.ndarray, inv_d_tail: float = 0.0) -> np.ndarray:
-        if not self.is_thin or self.lam_tail <= 0.0:
+    def a_diag(
+        self,
+        lam_clean: np.ndarray,
+        inv_d: np.ndarray,
+        inv_d_tail: float = 0.0,
+        lam_tail_eff: float | None = None,
+    ) -> np.ndarray:
+        lt = self.lam_tail if lam_tail_eff is None else float(lam_tail_eff)
+        if not self.is_thin or lt <= 0.0:
             return self.U2 @ ((lam_clean * lam_clean) * inv_d)
-        w = lam_clean * inv_d
+        w_top = (lam_clean * lam_clean) * inv_d
         w_tail = self.lam_tail * inv_d_tail
-        return np.maximum(self.U2 @ (lam_clean * (w - w_tail)) + w_tail, 0.0)
+        # Exact continuous extension of the unit-diagonal c0 == 0 formula as lt -> lam_tail.
+        base = self.U2 @ (w_top - lam_clean * w_tail) + w_tail
+        dl2 = lt * lt - self.lam_tail * self.lam_tail
+        if dl2 != 0.0:
+            base = base + (dl2 * inv_d_tail) * (1.0 - self.u2_row_sum)
+        return np.maximum(base, 0.0)
 
     def c_matvec(
         self,
@@ -288,11 +300,13 @@ class SpectralLD:
         lam_clean: np.ndarray,
         inv_d: np.ndarray,
         inv_d_tail: float = 0.0,
+        lam_tail_eff: float | None = None,
     ) -> np.ndarray:
-        if not self.is_thin or self.lam_tail <= 0.0:
+        lt = self.lam_tail if lam_tail_eff is None else float(lam_tail_eff)
+        if not self.is_thin or lt <= 0.0 or r_vec is None:
             return self.U @ ((lam_clean * inv_d) * ur)
         w = lam_clean * inv_d
-        w_tail = self.lam_tail * inv_d_tail
+        w_tail = lt * inv_d_tail
         return self.U @ ((w - w_tail) * ur) + w_tail * r_vec
 
     def rp_diag(self, lam_clean: np.ndarray, inv_d: np.ndarray, inv_d_tail: float = 0.0) -> np.ndarray:
@@ -1297,27 +1311,9 @@ def active_spectral_mask(
     lam_tail: float = 0.0,
 ) -> np.ndarray:
     """Rotation-invariant active eigenmode mask (includes/excludes the full nullspace together)."""
-    lam_max = max(1e-12, float(np.max(lam)) if lam.size > 0 else float(lam_tail))
-    tol_lam = max(1e-5 * lam_max, 4.0 * max(0.0, -float(lam_min_raw)))
-    pos = lam > tol_lam
-    if is_isolated is not None:
-        pos = pos | np.asarray(is_isolated, dtype=bool)
-    null = ~pos
-    d0_exp = int(np.sum(null))
-    d0_imp = int(n_null_implicit) if (n_null_implicit > 0 and lam_tail <= tol_lam) else 0
-    d0 = d0_exp + d0_imp
-    if d0 == 0:
-        return pos
-    q_pos = np.maximum(q, 0.0)
-    q_imp = max(0.0, float(q_null_implicit)) if n_null_implicit > 0 else 0.0
-    tot_modes = int(q_pos.size) + max(0, int(n_null_implicit))
-    q_mean = float(np.sum(q_pos) + q_imp) / float(max(1, tot_modes))
-    tol_q = 1e-10 * max(1.0, q_mean)
-    q0_sum = float(np.sum(q_pos[null])) + (q_imp if d0_imp > 0 else 0.0)
-    q0_bar = q0_sum / float(d0)
-    if q0_bar > tol_q:
-        return np.ones_like(pos, dtype=bool)
-    return pos
+    # Unconditional inclusion of ker(R) modes eliminates the tol_q discontinuity
+    # in ELBO and profile-ML evaluations across rank-deficient nullspace energy.
+    return np.ones(lam.shape, dtype=bool)
 
 
 def pool_nullspace_summary(
@@ -1356,10 +1352,7 @@ def pool_nullspace_summary(
         q0_bar = q0_sum / float(d0_tot)
         if d0_exp > 0:
             q_out[null] = q0_bar
-        tot_modes = k + max(0, int(n_null_implicit))
-        q_mean = float(np.sum(q_out) + q_imp) / float(max(1, tot_modes))
-        tol_q = 1e-10 * max(1.0, q_mean)
-        has_null = q0_bar > tol_q
+        has_null = True
     return lam_out, q_out, has_null, q0_bar, d0_imp
 
 
@@ -1409,7 +1402,7 @@ def _student_t3_mult_scale(m: int) -> float:
     w = np.where(lp > -700.0, np.exp(np.maximum(lp, -700.0)), 0.0)
     w /= float(np.sum(w))
     qb = np.exp(t)
-    s = max(0.6, 1.0 - 0.5 / float(m))
+    s = 1.0 - 0.5 / float(m)
     for _ in range(12):
         inv = 1.0 / (3.0 * s + qb)
         f = float(np.dot(w, 4.0 * qb * inv)) - 1.0
@@ -1523,6 +1516,7 @@ def fit_spectral_basis_is(
     is_null: np.ndarray | None = None,
     robust: bool = False,
     p_tot: float | None = None,
+    allow_res: bool = True,
 ) -> np.ndarray:
     """Exact Itakura-Saito MLE (or Gaussian-consistent Student-t nu=3 MLE) for:
         d = a0 + a1 * (lam + u * c(K * a0) * lam / (1 + lam)) + tau2 * lam^2,
@@ -1911,6 +1905,15 @@ def fit_spectral_basis_is(
             out[3] = x[3]
         return out, f0
 
+    if not allow_res:
+        x3, _ = _solve_3_mode(allow_tau)
+        out = np.empty(4 if allow_tau else 3, dtype=np.float64)
+        out[0] = x3[0]
+        out[1] = 0.0
+        out[2] = x3[1]
+        if allow_tau:
+            out[3] = x3[2]
+        return out
     if not allow_tau:
         out, _ = _fit_4_mode(False)
         return out

@@ -115,7 +115,19 @@ def reference_finemap_fixed_noise(
             w_mis = float(np.mean(np.clip(mis_num / d[cpl_pos], 0.0, 1.0)))
             d[is_iso_mode] = d[is_iso_mode] + w_mis * sig_cpl
     P = (vecs * (1.0 / d)) @ vecs.T
-    R_psd = (vecs * lam) @ vecs.T
+    if s > 0.0 and np.any(lam > 0.0):
+        a0_v = sigma2 * s
+        a1_v = max(sigma2 * (1.0 - s), 1e-12)
+        mean_g = float(np.mean(lam / (1.0 + lam)))
+        mean_l2 = float(np.mean(lam * lam))
+        tr_tot = max(a0_v + a1_v + a_res * mean_g + tau2 * mean_l2, 1e-12)
+        c0 = a0_v / tr_tot
+        lam_eff = lam + c0 / (1.0 + lam)
+        if np.any(is_iso_mode):
+            lam_eff = np.where(is_iso_mode, lam, lam_eff)
+    else:
+        lam_eff = lam
+    R_psd = (vecs * lam_eff) @ vecs.T
     PR = P @ R_psd
     a = np.diag(R_psd.T @ PR)
     log_pi = np.full(p, -math.log(p))
@@ -148,6 +160,12 @@ def reference_finemap_fixed_noise(
             md = max(md, float(np.max(np.abs(al_n - alphas[l]))))
             alphas[l], mus[l], lbfs[l] = al_n, mu_n, lm_n
             r = rl - R_psd @ (al_n * mu_n)
+        keep = [i for i in range(len(alphas)) if lbfs[i] > 1e-6]
+        if len(keep) < len(alphas):
+            alphas = [alphas[i] for i in keep]
+            mus = [mus[i] for i in keep]
+            lbfs = [lbfs[i] for i in keep]
+            md = max(md, 1e-2)
         if md < 1e-4:
             break
 
