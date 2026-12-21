@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from functools import lru_cache
 import math
 import os
 from collections import OrderedDict
@@ -38,11 +39,13 @@ def _available_memory_bytes() -> int:
         ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
     ):
         try:
-            raw_max = open(max_p, "r", encoding="utf-8").read().strip()
+            with open(max_p, "r", encoding="utf-8") as fh_max:
+                raw_max = fh_max.read().strip()
             if raw_max.isdigit():
                 lim = int(raw_max)
                 if 0 < lim < (1 << 60):
-                    cur = int(open(cur_p, "r", encoding="utf-8").read().strip())
+                    with open(cur_p, "r", encoding="utf-8") as fh_cur:
+                        cur = int(fh_cur.read().strip())
                     cg_avail = max(0, lim - cur)
                     avail = cg_avail if avail is None else min(avail, cg_avail)
                     break
@@ -1387,6 +1390,36 @@ def pool_nullspace_energy(
 _STUDENT_T3_GAUSS_SCALE = 0.6296619811716412
 
 
+@lru_cache(maxsize=4096)
+def _student_t3_mult_scale(m: int) -> float:
+    """Exact Gaussian-consistent scale s_m for m pooled modes under multivariate Student-t (nu = 3m).
+
+    Solves E_{Q ~ chi2_m}[4 * (Q / m) / (3 * s_m + Q / m)] = 1 via self-normalized
+    shifted log-Gamma quadrature and Newton iteration. Equals _STUDENT_T3_GAUSS_SCALE at m = 1
+    and converges smoothly to 1 - 1/(2m) -> 1 as m -> inf with zero discontinuity.
+    """
+    if m <= 1:
+        return _STUDENT_T3_GAUSS_SCALE
+    a = 0.5 * float(m)
+    sa = math.sqrt(a)
+    y_lo = -max(14.0, 38.0 / sa)
+    y = np.linspace(y_lo, 14.0, 193, dtype=np.float64)
+    t = y / sa
+    lp = a * (t - np.expm1(t))
+    w = np.where(lp > -700.0, np.exp(np.maximum(lp, -700.0)), 0.0)
+    w /= float(np.sum(w))
+    qb = np.exp(t)
+    s = max(0.6, 1.0 - 0.5 / float(m))
+    for _ in range(12):
+        inv = 1.0 / (3.0 * s + qb)
+        f = float(np.dot(w, 4.0 * qb * inv)) - 1.0
+        if abs(f) < 1e-15:
+            break
+        df = -12.0 * float(np.dot(w, qb * inv * inv))
+        s -= f / df
+    return float(s)
+
+
 def _solve_spd_small(
     H: tuple[tuple[float, ...], ...],
     g: tuple[float, ...],
@@ -1516,12 +1549,20 @@ def fit_spectral_basis_is(
         lp = lam[pos_m]
         qp = q[pos_m]
         wnp = wn_all[pos_m]
+        wp_raw = w[pos_m]
     else:
         w0_n = 0.0
         q0_n = 0.0
         lp = lam
         qp = q
         wnp = wn_all
+        wp_raw = w
+
+    if robust and wp_raw.size > 0 and bool(np.any(wp_raw > 1.5)):
+        c3_v = np.full(wp_raw.shape, c3, dtype=np.float64)
+        for j_m in np.flatnonzero(wp_raw > 1.5):
+            c3_v[j_m] = 3.0 * _student_t3_mult_scale(max(2, int(round(float(wp_raw[j_m])))))
+        c3 = c3_v
 
     wnp_q = wnp * qp
     lp2 = lp * lp

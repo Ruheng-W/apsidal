@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.4.0"
+    assert apsidal.__version__ == "0.4.1"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -1187,3 +1187,230 @@ def test_v040_sparse_tied_blocks_matches_dense_and_skips_single_tie_flat():
     _spectral.clear_ld_cache()
     r3 = apsidal.finemap(z3, aslinearoperator(R3), backend='numpy')
     assert r3.diagnostics.get('sparse_rank_stop_reason') != 'flat_spectrum'
+
+
+
+def test_v041_true_ncpl_2828_2829_size_switch():
+    """True coupled n_cpl == 2828 vs 2829 crosses the 64 MB dense shortcut cleanly."""
+    import scipy.sparse as sp
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(282829)
+    for p_sz, expect_full in ((2828, True), (2829, False)):
+        R_band = sp.diags(
+            [np.full(p_sz - abs(k), 0.55 ** abs(k)) for k in range(-2, 3)],
+            list(range(-2, 3)),
+            shape=(p_sz, p_sz),
+            format="lil",
+        )
+        blk = 0.9 ** np.abs(np.arange(80)[:, None] - np.arange(80)[None, :])
+        R_band[:80, :80] = blk
+        R_sp = R_band.tocsr()
+
+        _spectral.clear_ld_cache()
+        spec = _spectral.prepare_spectral_ld(R_sp)
+        n_cpl = spec.p - int(np.sum(spec.is_isolated))
+        assert n_cpl == p_sz, f"Expected all variants coupled: n_cpl={n_cpl} != {p_sz}"
+        if expect_full:
+            assert spec.rank_stop_reason == "full_rank"
+            assert spec.lam.size == p_sz
+        else:
+            assert spec.rank_stop_reason != "full_rank" or spec.lam.size == p_sz
+
+        z_null = rng.standard_normal(p_sz)
+        r_null = apsidal.finemap(z_null, R_sp, backend="numpy")
+        assert len(r_null.credible_sets) == 0
+
+        z_sig = z_null + 8.5 * R_sp[:, 40].toarray().ravel()
+        r_sp = apsidal.finemap(z_sig, R_sp, backend="numpy")
+        assert any(40 in cs["indices"] for cs in r_sp.credible_sets)
+        if expect_full:
+            _spectral.clear_ld_cache()
+            r_dn = apsidal.finemap(z_sig, R_sp.toarray(), backend="numpy")
+            assert float(np.max(np.abs(r_sp.pip - r_dn.pip))) < 1e-11
+
+
+def test_v041_p4000_200x_identical_blocks_crossover():
+    """p = 4,000 (200x identical 20x20 blocks) reaches full_rank and matches dense to 1e-11."""
+    import scipy.sparse as sp
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(4000200)
+    b20 = sp.csr_matrix(0.8 ** np.abs(np.arange(20)[:, None] - np.arange(20)[None, :]))
+    R_sp = sp.block_diag([b20] * 200, format="csr")
+    z = rng.standard_normal(4000)
+    for c in (10, 1010, 2510, 3810):
+        z += 8.5 * R_sp[:, c].toarray().ravel()
+    _spectral.clear_ld_cache()
+    r_sp = apsidal.finemap(z, R_sp, backend="numpy")
+    assert r_sp.diagnostics.get("sparse_rank_stop_reason") == "full_rank"
+    _spectral.clear_ld_cache()
+    r_dn = apsidal.finemap(z, R_sp.toarray(), backend="numpy")
+    assert float(np.max(np.abs(r_sp.pip - r_dn.pip))) < 1e-11
+
+
+def test_v041_u1_bernoulli_kl_elbo_continuity():
+    """_compute_exact_elbo is smooth across lbf -> 0 (no -log_prior_odds jump on dead components)."""
+    import math
+    from apsidal import _finemap
+
+    lam = np.array([2.0, 1.0, 0.5], dtype=np.float64)
+    active_m = np.ones(3, dtype=bool)
+    q_spec = np.array([2.0, 1.0, 0.5], dtype=np.float64)
+    d_vec = np.array([2.0, 1.0, 0.5], dtype=np.float64)
+    log_odds = 3.86
+
+    base_elbo = _finemap._compute_exact_elbo(lam, active_m, q_spec, d_vec, [], [], log_odds, lbfs=[])
+    prev_val = None
+    vals = {}
+    for lbf_v in (0.0, 1e-4, 0.035, 1.0, 4.0, 20.0):
+        val = _finemap._compute_exact_elbo(
+            lam, active_m, q_spec, d_vec, [lbf_v], [1.0 if lbf_v > 0.0 else 0.0], log_odds, lbfs=[lbf_v]
+        ) - base_elbo
+        vals[lbf_v] = val
+        if prev_val is not None:
+            assert val >= prev_val - 1e-12
+        prev_val = val
+
+    assert abs(vals[0.0]) < 1e-15
+    assert abs(vals[1e-4]) < 1e-4
+    assert 0.0 <= vals[0.035] < 5e-3
+    expected_strong = 20.0 - (log_odds + math.log1p(math.exp(-log_odds)))
+    assert abs(vals[20.0] - expected_strong) < 1e-5
+
+
+def test_v041_u2_thin_spectrum_phase1_unbiasedness():
+    """Phase-1 robust noise on thin spectra is unbiased (~1.00, not 1.35) across ranks 32, 64, 256."""
+    import scipy.sparse as sp
+    from apsidal import _finemap, _spectral
+
+    p = 1000
+    idx = np.arange(p)
+    R_ar = 0.85 ** np.abs(idx[:, None] - idx[None, :])
+    L_ar = np.linalg.cholesky(R_ar)
+    R_sp = sp.csc_matrix(np.where(np.abs(R_ar) > 1e-6, R_ar, 0.0))
+    rng = np.random.default_rng(4242)
+    z_draws = [L_ar @ rng.standard_normal(p) for _ in range(8)]
+
+    for rk in (32, 64, 256):
+        spec = _spectral.prepare_spectral_ld(R_sp, max_rank=rk)
+        s2_vals = []
+        for zn in z_draws:
+            uz = spec.U.T @ zn
+            qt = max(0.0, float(np.dot(zn, zn) - np.dot(uz, uz)))
+            s2, _, _, _ = _finemap._estimate_noise_4(
+                spec.lam, uz * uz, allow_tau=False, robust_sigma=True,
+                is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw,
+                n_null_implicit=spec.n_null_implicit, q_null_implicit=qt, lam_tail=spec.lam_tail,
+            )
+            s2_vals.append(s2)
+        mean_s2 = float(np.mean(s2_vals))
+        assert 0.95 <= mean_s2 <= 1.12, f"rank={rk}: biased Phase-1 sigma2={mean_s2:.4f}"
+
+
+def test_v041_u3_rank_deficient_nullspace_continuity():
+    """Rank-deficient matched LD exhibits zero sigma2 / s cliff across eps crossing tol_q."""
+    rng = np.random.default_rng(21203)
+    X = rng.standard_normal((100, 300))
+    X = (X - X.mean(axis=0)) / X.std(axis=0)
+    R = (X.T @ X) / 100.0
+    vals, vecs = np.linalg.eigh(R)
+    pos = vals > 1e-10
+    Rs = (vecs[:, pos] * np.sqrt(vals[pos])) @ vecs[:, pos].T
+    b = np.zeros(300)
+    b[rng.choice(300, 12, replace=False)] = rng.choice([-1.0, 1.0], 12) * 5.0
+    z = Rs @ rng.standard_normal(300) + R @ b
+    eps_vec = rng.standard_normal(300)
+
+    prev = None
+    for eps in (0.0, 1e-6, 3e-6, 1e-5, 3e-5, 1e-4):
+        res = apsidal.finemap(z + eps * eps_vec, R, backend="numpy")
+        if prev is not None:
+            assert abs(res.sigma2 - prev.sigma2) < 0.02
+            assert abs(res.s_mismatch - prev.s_mismatch) < 1e-3
+            assert float(np.max(np.abs(res.pip - prev.pip))) < 0.01
+        prev = res
+
+
+def test_v041_loo_w2_norm_factored_dense_parity():
+    """LOO pred / max(1, ||w||_2^2) produces identical PIPs and flip/outlier probs on FactoredLD vs dense."""
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(90909)
+    X = rng.standard_normal((120, 240))
+    X = (X - X.mean(axis=0)) / X.std(axis=0)
+    R_d = (X.T @ X) / 120.0
+    fl = apsidal.FactoredLD(X)
+    vals, vecs = np.linalg.eigh(R_d)
+    pos = vals > 1e-10
+    L = (vecs[:, pos] * np.sqrt(vals[pos])) @ vecs[:, pos].T
+    b = np.zeros(240)
+    b[[30, 150]] = [7.5, -7.0]
+    z = R_d @ b + L @ rng.standard_normal(240)
+    z[31] = -z[31]
+    z[200] += 9.5
+
+    _spectral.clear_ld_cache()
+    r_d = apsidal.finemap(z, R_d, backend="numpy")
+    _spectral.clear_ld_cache()
+    r_f = apsidal.finemap(z, fl, backend="numpy")
+    assert float(np.max(np.abs(r_d.pip - r_f.pip))) < 1e-10
+    assert float(np.max(np.abs(r_d.flip_prob - r_f.flip_prob))) < 1e-10
+    assert float(np.max(np.abs(r_d.outlier_prob - r_f.outlier_prob))) < 1e-10
+
+
+def test_v041_pip_independent_of_coverage():
+    """Posterior inclusion probabilities must not depend on the requested CS coverage level."""
+    rng = np.random.default_rng(20261221)
+    p = 80
+    X = rng.standard_normal((120, p))
+    X = (X - X.mean(0)) / np.maximum(X.std(0), 1e-12)
+    R = (X.T @ X) / 120.0
+    np.fill_diagonal(R, 1.0)
+    b = np.zeros(p)
+    b[10] = 6.5; b[30] = -5.8; b[55] = 7.2
+    z = R @ b + rng.multivariate_normal(np.zeros(p), R)
+    p95 = apsidal.finemap(z, R, coverage=0.95, backend="numpy").pip
+    for cov in (0.50, 0.80, 0.99):
+        pc = apsidal.finemap(z, R, coverage=cov, backend="numpy").pip
+        np.testing.assert_array_equal(p95, pc)
+
+
+def test_v041_fixtie_concordant_and_opposing_twins():
+    # Concordant tied LD-twin flips repair without halving; allele-flip & permutation invariant.
+    rng = np.random.default_rng(20261221)
+    p = 60
+    ix = np.arange(p)
+    R = 0.7 ** np.abs(ix[:, None] - ix[None, :])
+    R[:10, 10:] = 0.0
+    R[10:, :10] = 0.0
+    R[:10, :10] = 0.999
+    np.fill_diagonal(R, 1.0)
+    z = rng.multivariate_normal(np.zeros(p), R)
+    z[:10] = 12.0
+    z[8:10] = -12.0
+    r1 = apsidal.finemap(z, R, backend="numpy")
+    assert len(r1.credible_sets) == 1
+    assert r1.flip_prob[8] > 0.5 and r1.flip_prob[9] > 0.5
+    perm = list(range(p))
+    perm[8], perm[9] = perm[9], perm[8]
+    r2 = apsidal.finemap(z[perm], R[np.ix_(perm, perm)], backend="numpy")
+    np.testing.assert_allclose(r1.pip[perm], r2.pip, atol=1e-12)
+    sgn = np.ones(p)
+    sgn[9] = -1.0
+    r3 = apsidal.finemap(z * sgn, R * np.outer(sgn, sgn), backend="numpy")
+    np.testing.assert_allclose(r1.pip, r3.pip, atol=1e-12)
+    np.testing.assert_allclose(r1.flip_prob, r3.flip_prob, atol=1e-12)
+
+
+def test_v041_u3_elbo_no_collapse_on_rounded_z():
+    # Guarding s <= 2e-5 snap on q0_val > 0 keeps returned ELBO finite/calibrated on rounded rank-deficient z.
+    rng = np.random.default_rng(123)
+    X = rng.standard_normal((250, 1000))
+    X = (X - X.mean(0)) / np.maximum(X.std(0), 1e-12)
+    R = (X.T @ X) / 250.0
+    z_true = X.T @ (rng.standard_normal(250) / np.sqrt(250.0)) + 8.0 * R[:, 500]
+    fl = apsidal.FactoredLD(X)
+    for dec in (4, 3, 2):
+        r = apsidal.finemap(np.round(z_true, dec), fl, backend="numpy")
+        assert np.isfinite(r.elbo) and r.elbo > 0.0, (dec, r.elbo, r.s_mismatch)

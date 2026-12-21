@@ -156,7 +156,7 @@ def _estimate_noise_4(
 
     la = lam_p[pos]
     qa = q_p[pos]
-    n_imp_null_act = d0_imp if has_null else 0
+    n_imp_null_act = d0_imp
     n_imp_pos_act = (int(n_null_implicit) - d0_imp) if (n_null_implicit > 0 and lam_tail > 0.0) else 0
     if la.size + (1 if n_imp_pos_act > 0 else 0) < 4:
         s2, s, t2 = _estimate_noise_params(
@@ -182,10 +182,11 @@ def _estimate_noise_4(
         null_m = null_m & (~np.asarray(is_isolated, dtype=bool))
     n_null_exp = int(np.sum(null_m))
     n_null_tot = n_null_exp + n_imp_null_act
-    if has_null and n_null_tot > 0:
+    q0_val = 0.0
+    if n_null_tot > 0:
         q0_val = q0_bar_pool if n_imp_null_act > 0 else float(np.mean(q_p[null_m]))
         la = np.concatenate(([0.0], la))
-        qa = np.concatenate(([max(1e-10, q0_val)], qa))
+        qa = np.concatenate(([max(0.0, q0_val)], qa))
         wa = np.concatenate(([float(n_null_tot)], wa))
         is_null_v = np.concatenate(([True], is_null_v))
 
@@ -200,12 +201,10 @@ def _estimate_noise_4(
     t2 = float(th[3]) if allow_tau else 0.0
     s2 = a0 + a1
     s = a0 / s2 if s2 > 0.0 else 0.0
-    if not has_null and s <= 2e-5 and a_res <= 1e-12:
+    if s <= 2e-5 and a_res <= 1e-12 and (n_null_tot == 0 or q0_val <= 0.0):
         s = 0.0
         s2 = a1
         a_res = 0.0
-    elif has_null:
-        s = max(s, 1e-5)
     return s2, s, t2, a_res
 
 
@@ -536,6 +535,8 @@ def _corruption_estep(
     repaired = np.zeros(p, dtype=bool)
     max_repairs = max(1, p // 5)
 
+    p2_diag = np.maximum(spec.precision_diag(inv_d * inv_d, inv_d_tail * inv_d_tail), p_diag * p_diag)
+    w2_norm = np.maximum(0.0, p2_diag / (p_diag * p_diag) - 1.0)
     # Require genuine LD tagging (1 / (p_diag * sigma2) < 0.7) to repair
     tagged = (p_diag * max(1.0, sigma2)) > 1.4
 
@@ -547,18 +548,26 @@ def _corruption_estep(
             break
         # Handle exact ties simultaneously (preserves exact permutation/collinear symmetry)
         ties = np.where(score >= best - 1e-7 * max(1.0, abs(best)))[0]
-        tie_sub = np.abs(spec.submatrix(ties, ties)) if len(ties) > 1 else None
+        raw_deltas = np.empty(len(ties), dtype=np.float64)
         for ti, j in enumerate(ties):
-            if tie_sub is not None:
-                coup = float(np.sum(tie_sub[ti])) - 1.0
-                damp = 1.0 / (1.0 + max(0.0, coup))
-            else:
-                damp = 1.0
             if fp[j] >= op[j]:
                 target_j = -z_eff[j]
             else:
-                target_j = pred[j]
-            delta_j = damp * (target_j - z_eff[j])
+                target_j = pred[j] / max(1.0, float(w2_norm[j]))
+            raw_deltas[ti] = target_j - z_eff[j]
+        tie_sub = spec.submatrix(ties, ties) if len(ties) > 1 else None
+        for ti, j in enumerate(ties):
+            if tie_sub is not None:
+                dj = raw_deltas[ti]
+                opp = math.fsum(
+                    abs(float(tie_sub[ti, tk]))
+                    for tk in range(len(ties))
+                    if tk != ti and tie_sub[ti, tk] * dj * raw_deltas[tk] < 0.0
+                )
+                damp = 1.0 / (1.0 + opp)
+            else:
+                damp = 1.0
+            delta_j = damp * raw_deltas[ti]
             z_eff[j] += delta_j
             ur_cur += U[j] * delta_j
             repaired[j] = True
@@ -895,6 +904,14 @@ def _clean_z_bayesian(
     )
 
 
+def _softplus_scalar(x: float) -> float:
+    if x > 30.0:
+        return x
+    if x < -30.0:
+        return math.exp(x)
+    return math.log1p(math.exp(x))
+
+
 def _compute_exact_elbo(
     lam: np.ndarray,
     active_m: np.ndarray,
@@ -907,6 +924,7 @@ def _compute_exact_elbo(
     q_null_implicit: float = 0.0,
     d_tail: float = 1.0,
     tail_active: bool = False,
+    lbfs: list[float] | None = None,
 ) -> float:
     """Exact SuSiE-inf variational ELBO plus per-component sparsity prior."""
     if not np.any(active_m) and not (n_null_implicit > 0 and tail_active):
@@ -920,8 +938,21 @@ def _compute_exact_elbo(
         dt = max(float(d_tail), 1e-12)
         qt_bar = max(0.0, float(q_null_implicit)) / float(n_null_implicit)
         ell += -0.5 * float(n_null_implicit) * (math.log(dt) + qt_bar / dt)
-    n_act = sum(1 for vl in vs if vl > 0.0)
-    return ell + float(sum(neg_kls)) - float(n_act) * log_prior_odds
+    if lbfs is None:
+        n_act = sum(1 for vl in vs if vl > 0.0)
+        return ell + float(sum(neg_kls)) - float(n_act) * log_prior_odds
+    # Exact smooth posterior-active spike-and-slab variational ELBO adjustment:
+    # With prior pi_act = sigmoid(-log_prior_odds) and posterior q_l = sigmoid(lbf_l - log_prior_odds),
+    # the exact component ELBO is q_l * lbf_l - KL(Bern(q_l) || Bern(pi_act))
+    # = softplus(lbf_l - log_prior_odds) - softplus(-log_prior_odds).
+    # Subtracting the already-included active lbf_l yields a smooth C-infinity penalty:
+    # 0 at lbf_l -> 0 (dead components) and log(pi_act) ~ -log_prior_odds for lbf_l >> log_prior_odds.
+    sp_neg = _softplus_scalar(-log_prior_odds)
+    slab_adj = 0.0
+    for vl, lm in zip(vs, lbfs):
+        if vl > 0.0 and lm > 0.0:
+            slab_adj += _softplus_scalar(lm - log_prior_odds) - sp_neg - lm
+    return ell + float(sum(neg_kls)) + slab_adj
 
 
 def _run_ibss_fit(
@@ -1120,7 +1151,7 @@ def _run_ibss_fit(
     elbo = _compute_exact_elbo(
         lam, active_m, q_final, d_vec, exact_nkls, vs, log_prior_odds,
         n_null_implicit=spec.n_null_implicit, q_null_implicit=q_tail_final,
-        d_tail=d_tail, tail_active=tail_active_m,
+        d_tail=d_tail, tail_active=tail_active_m, lbfs=lbfs,
     )
     return {
         "alphas": alphas,
@@ -1238,7 +1269,7 @@ def _solve_single_locus(
     # a real sparse signal for inflated tau2; masks the CS and its tight LD twins (|r| >= 0.90).
     for _rround in range(2):
         qa_cur = [sigmoid(lm - log_prior_odds) for lm in best["lbfs"]]
-        css_cur = _extract_credible_sets(spec, best["alphas"], best["lbfs"], best["vs"], qa_cur, coverage, log_prior_odds)
+        css_cur = _extract_credible_sets(spec, best["alphas"], best["lbfs"], best["vs"], qa_cur, 0.95, log_prior_odds)
         if not css_cur:
             break
         improved = False
@@ -1329,7 +1360,7 @@ def _solve_single_locus(
         best["elbo"] = _compute_exact_elbo(
             lam, active_m, qp_f, dv_p, nk_p, best["vs"], log_prior_odds,
             n_null_implicit=spec.n_null_implicit, q_null_implicit=qt_f,
-            d_tail=dt_p, tail_active=tail_active_m,
+            d_tail=dt_p, tail_active=tail_active_m, lbfs=best["lbfs"],
         )
 
     alphas = best["alphas"]
