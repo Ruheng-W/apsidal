@@ -60,10 +60,10 @@ def _mv_ser_step(
     cp = c_mat[:, any_pos] * s    # (M, m_pos)
     lp = log_pi[any_pos]          # (m_pos,)
 
-    # Estimate upper bound for v_tot from univariate scaled sufficient stats
-    valid_a = ap > 1e-12
-    z2_u = np.where(valid_a, (cp * cp) / np.where(valid_a, ap, 1.0), 0.0)
-    v_mle = np.where(valid_a, np.maximum(0.0, z2_u - 1.0) / np.where(valid_a, ap, 1.0), 0.0)
+    # Smooth C^inf upper bound for v_tot from scaled sufficient stats (vanishes smoothly
+    # as a_{mj} -> 0 so tiny cross-LD on masked variants never explodes v_hi).
+    a_col_max = np.max(ap, axis=0, keepdims=True)
+    v_mle = np.maximum(0.0, cp * cp - ap) / (ap * ap + 1e-6 * (a_col_max * a_col_max))
     v_max = float(np.max(v_mle))
     if v_max <= 1e-12:
         alpha = softmax_1d(log_pi)
@@ -372,7 +372,7 @@ def _solve_multi_core(
                 if np.any(G_miss != 0.0):
                     entry = (miss, G_miss, G_miss * G_miss)
         cross_list.append(entry)
-        lam_clean_list.append(lm_m if entry is not None else spec.lam)
+        lam_clean_list.append(lm_m)
         uz_list.append(spec.U.T @ z_eff)
 
     if n_list is not None and len(n_list) == M and all(x is not None and float(x) > 0 for x in n_list):
@@ -395,15 +395,13 @@ def _solve_multi_core(
             s2, sm, t2 = _estimate_noise_params(spec.lam, uz_list[m] ** 2, allow_tau=False, robust_sigma=True, is_isolated=spec.is_isolated, lam_min_raw=spec.lam_min_raw, use_native=use_native, n_threads=n_threads)
             sigma2s[m], s_miss[m], tau2s[m] = s2, sm, t2
 
-    def build_suff() -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray], list[np.ndarray]]:
+    def build_suff() -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
         a_mat = np.zeros((M, p), dtype=np.float64)
         w_list: list[np.ndarray] = []
-        d_list: list[np.ndarray] = []
         inv_d_list: list[np.ndarray] = []
         for m, spec in enumerate(specs):
             if spec is None:
                 w_list.append(np.zeros(0))
-                d_list.append(np.zeros(0))
                 inv_d_list.append(np.zeros(0))
                 continue
             lm_m = lam_clean_list[m]
@@ -416,9 +414,8 @@ def _solve_multi_core(
                 miss, _, G2 = cr
                 a_mat[m, miss] = inv_d @ G2
             w_list.append(lm_m * inv_d)
-            d_list.append(d)
             inv_d_list.append(inv_d)
-        return a_mat, w_list, d_list, inv_d_list
+        return a_mat, w_list, inv_d_list
 
     def build_c(ur_list: list[np.ndarray], w_list: list[np.ndarray], inv_d_list: list[np.ndarray]) -> np.ndarray:
         c_mat = np.zeros((M, p), dtype=np.float64)
@@ -442,7 +439,7 @@ def _solve_multi_core(
             out_u = out_u + Gm @ v_full[miss]
         return out_u
 
-    a_mat, w_list, d_list, inv_d_list = build_suff()
+    a_mat, w_list, inv_d_list = build_suff()
     ur_list = [u.copy() for u in uz_list]
 
     alphas: list[np.ndarray] = []
@@ -513,7 +510,7 @@ def _solve_multi_core(
                 ur_list[m] = ur_list[m] - project_vec(m, al * mm[m])
         n_iter += 1
         refresh_noise(allow_tau=False, robust_sigma=True)
-        a_mat, w_list, d_list, inv_d_list = build_suff()
+        a_mat, w_list, inv_d_list = build_suff()
 
     # Joint IBSS refinement
     for _ in range(50):
@@ -549,7 +546,7 @@ def _solve_multi_core(
             max_diff = max(max_diff, 1e-2)
 
         nd = refresh_noise()
-        a_mat, w_list, d_list, inv_d_list = build_suff()
+        a_mat, w_list, inv_d_list = build_suff()
         if max_diff < 1e-4 and nd < 1e-3:
             converged = True
             break
@@ -639,6 +636,12 @@ def finemap_multi_ancestry(
         if len(n_list) != M:
             raise ValueError(f"n_list length {len(n_list)} != len(z_list) {M}")
         n_list = [validate_optional_n(x, f"n_list[{i}]") for i, x in enumerate(n_list)]  # type: ignore[misc]
+        n_set = sum(x is not None for x in n_list)
+        if 0 < n_set < M:
+            raise ValueError(
+                f"n_list must provide positive sample sizes for all {M} ancestries or be None; "
+                f"got {n_set} of {M} non-None entries"
+            )
     p = np.asarray(z_list[0]).shape[0] if np.asarray(z_list[0]).ndim >= 1 else 0
     A_arr: np.ndarray | None = None
     if annotations is not None:

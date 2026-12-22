@@ -8,7 +8,7 @@ from ._multi import finemap_multi_ancestry
 from ._spectral import FactoredLD, SpectralLD, prepare_spectral_ld
 from ._types import ColocResult, FineMapResult
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",

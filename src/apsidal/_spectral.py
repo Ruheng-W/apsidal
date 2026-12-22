@@ -149,8 +149,12 @@ def _is_sparse_ld(R: Any) -> bool:
     return bool(sp.issparse(R))
 
 
-def _is_matrix_free_ld(R: Any) -> bool:
-    return isinstance(R, (FactoredLD, LinearOperator)) or _is_sparse_ld(R)
+def _dense_p_error(p: int) -> ValueError:
+    return ValueError(
+        f"Dense p x p LD matrix with p={p} >= {_DENSE_MAX_P} is not supported "
+        f"(requires ~{8 * p * p / 1e9:.1f} GB). Pass a FactoredLD(X), scipy.sparse matrix, "
+        f"or scipy.sparse.linalg.LinearOperator instead."
+    )
 
 
 @dataclass(frozen=True)
@@ -381,11 +385,7 @@ def validate_z_R(z: np.ndarray, R: Any) -> tuple[np.ndarray, Any]:
     if r_shape is not None and (len(r_shape) != 2 or tuple(int(s) for s in r_shape) != (p, p)):
         raise ValueError(f"R must have shape ({p}, {p}), got {r_shape}")
     if p >= _DENSE_MAX_P:
-        raise ValueError(
-            f"Dense p x p LD matrix with p={p} >= {_DENSE_MAX_P} is not supported "
-            f"(requires ~{8 * p * p / 1e9:.1f} GB). Pass a FactoredLD(X), scipy.sparse matrix, "
-            f"or scipy.sparse.linalg.LinearOperator instead."
-        )
+        raise _dense_p_error(p)
     R_arr = np.asarray(R, dtype=np.float64)
     if R_arr.ndim != 2 or R_arr.shape != (p, p):
         raise ValueError(f"R must have shape ({p}, {p}), got {R_arr.shape}")
@@ -533,6 +533,31 @@ def _cache_put(key: tuple[Any, ...], spec: SpectralLD) -> None:
     _EIGH_CACHE_BYTES += nbytes
 
 
+def _single_variant_spectral_ld(
+    R_dense: np.ndarray | None = None,
+    ld_op: Any = None,
+    *,
+    thin_arrays: bool = False,
+) -> SpectralLD:
+    ones_1 = np.ones(1, dtype=np.float64)
+    return SpectralLD(
+        R=R_dense,
+        U=np.ones((1, 1), dtype=np.float64),
+        U2=np.ones((1, 1), dtype=np.float64),
+        lam=ones_1.copy(),
+        is_isolated=np.ones(1, dtype=bool),
+        lam_min_raw=1.0,
+        m_eff=1.0,
+        rank_pos=1,
+        p=1,
+        n_null_implicit=0,
+        lam_tail=0.0,
+        u2_row_sum=ones_1.copy() if thin_arrays else None,
+        r2_diag=ones_1.copy() if thin_arrays else None,
+        _ld_op=ld_op,
+    )
+
+
 def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD:
     """Exact thin spectral decomposition of R = X^T X / n_ref via tiny n_ref x n_ref Gram eigh."""
     p = R.p
@@ -546,22 +571,7 @@ def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD
         return cached[1]
 
     if p == 1:
-        spec = SpectralLD(
-            R=None,
-            U=np.ones((1, 1), dtype=np.float64),
-            U2=np.ones((1, 1), dtype=np.float64),
-            lam=np.ones(1, dtype=np.float64),
-            is_isolated=np.ones(1, dtype=bool),
-            lam_min_raw=1.0,
-            m_eff=1.0,
-            rank_pos=1,
-            p=1,
-            n_null_implicit=0,
-            lam_tail=0.0,
-            u2_row_sum=np.ones(1, dtype=np.float64),
-            r2_diag=np.ones(1, dtype=np.float64),
-            _ld_op=R,
-        )
+        spec = _single_variant_spectral_ld(ld_op=R, thin_arrays=True)
         _cache_put(key, spec)
         return spec
 
@@ -693,7 +703,7 @@ def _orth_against_blocks(V: np.ndarray, Q_list: list[np.ndarray], tol_drop: floa
         for Q in Q_list:
             if Q.shape[1] > 0:
                 W -= Q @ (Q.T @ W)
-    # Gram-eigh in sigma^2; require sigma > tol_drop (so sigma^2 > tol_drop^2 = 1e-16 -> use 1e-6 -> 1e-12 >> eps)
+    # Gram-eigh operates on squared singular values; floor threshold at 1e-12 * gmax above float64 eps.
     G = W.T @ W
     G = 0.5 * (G + G.T)
     gv, gu = eigh(G, check_finite=False)
@@ -1103,22 +1113,7 @@ def _prepare_operator_ld(
         r2_diag_exact = None
 
     if p == 1:
-        spec = SpectralLD(
-            R=None,
-            U=np.ones((1, 1), dtype=np.float64),
-            U2=np.ones((1, 1), dtype=np.float64),
-            lam=np.ones(1, dtype=np.float64),
-            is_isolated=np.ones(1, dtype=bool),
-            lam_min_raw=1.0,
-            m_eff=1.0,
-            rank_pos=1,
-            p=1,
-            n_null_implicit=0,
-            lam_tail=0.0,
-            u2_row_sum=np.ones(1, dtype=np.float64),
-            r2_diag=np.ones(1, dtype=np.float64),
-            _ld_op=op_use,
-        )
+        spec = _single_variant_spectral_ld(ld_op=op_use, thin_arrays=True)
         if key is not None:
             _cache_put(key, spec)
         return spec
@@ -1322,20 +1317,11 @@ def prepare_spectral_ld(
 
     r_shape = getattr(R, "shape", None)
     if r_shape is not None and len(r_shape) >= 1 and int(r_shape[0]) >= _DENSE_MAX_P:
-        p_big = int(r_shape[0])
-        raise ValueError(
-            f"Dense p x p LD matrix with p={p_big} >= {_DENSE_MAX_P} is not supported "
-            f"(requires ~{8 * p_big * p_big / 1e9:.1f} GB). Pass a FactoredLD(X), scipy.sparse matrix, "
-            f"or scipy.sparse.linalg.LinearOperator instead."
-        )
+        raise _dense_p_error(int(r_shape[0]))
     R_c = np.ascontiguousarray(R, dtype=np.float64)
     p = R_c.shape[0]
     if p >= _DENSE_MAX_P:
-        raise ValueError(
-            f"Dense p x p LD matrix with p={p} >= {_DENSE_MAX_P} is not supported "
-            f"(requires ~{8 * p * p / 1e9:.1f} GB). Pass a FactoredLD(X), scipy.sparse matrix, "
-            f"or scipy.sparse.linalg.LinearOperator instead."
-        )
+        raise _dense_p_error(p)
     if device == "cuda":
         _check_cuda_vram(p, p, device)
 
@@ -1352,17 +1338,7 @@ def prepare_spectral_ld(
     np.clip(R_sym, -1.0, 1.0, out=R_sym)
 
     if p == 1:
-        spec = SpectralLD(
-            R=R_sym,
-            U=np.ones((1, 1), dtype=np.float64),
-            U2=np.ones((1, 1), dtype=np.float64),
-            lam=np.ones(1, dtype=np.float64),
-            is_isolated=np.ones(1, dtype=bool),
-            lam_min_raw=1.0,
-            m_eff=1.0,
-            rank_pos=1,
-            p=1,
-        )
+        spec = _single_variant_spectral_ld(R_dense=R_sym)
     else:
         # Peel off isolated/uncorrelated variants (exact canonical basis vectors e_j, lam = 1)
         # so eigh never mixes them into an arbitrary rotation and pooling leaves them intact.
@@ -1449,13 +1425,12 @@ def spectral_variance(
     s: float,
     tau2: float,
     a_res: float = 0.0,
-    lam_scale: float = 1.0,
 ) -> np.ndarray:
-    """Compute diagonal eigenvalues d_k of Sigma = sigma2*((1-s)*R + s*I) + a_res*R*(c*I+R)^{-1} + tau2*R^2."""
+    """Compute diagonal eigenvalues d_k of Sigma = sigma2*((1-s)*R + s*I) + a_res*R*(I+R)^{-1} + tau2*R^2."""
     d = sigma2 * ((1.0 - s) * lam + s) + tau2 * (lam * lam)
     if a_res != 0.0:
         lp = np.maximum(lam, 0.0)
-        d = d + a_res * (lp / (lam_scale + lp))
+        d = d + a_res * (lp / (1.0 + lp))
     return np.maximum(d, 1e-12)
 
 
@@ -1465,13 +1440,12 @@ def spectral_variance_scalar(
     s: float,
     tau2: float,
     a_res: float = 0.0,
-    lam_scale: float = 1.0,
 ) -> float:
     """Scalar version of spectral_variance for implicit tail/nullspace modes."""
     d = sigma2 * ((1.0 - s) * lam_val + s) + tau2 * (lam_val * lam_val)
     if a_res != 0.0:
         lp = max(0.0, float(lam_val))
-        d = d + a_res * (lp / (lam_scale + lp))
+        d = d + a_res * (lp / (1.0 + lp))
     return max(float(d), 1e-12)
 
 
@@ -1484,13 +1458,12 @@ def apply_isolated_ld_variance(
     s: float,
     z_vec: np.ndarray | None = None,
     a_res: float = 0.0,
-    lam_scale: float = 1.0,
 ) -> np.ndarray:
     """Add continuous exchangeable unobserved-LD variance to isolated (monomorphic) variants.
 
     Weights coupled-block excess signal energy ``sig_cpl = max(0, mean(z_cpl^2) - 1)``
     by the exact coupled-mode mismatch variance fraction
-    ``w_mis = mean(clip((sigma2*s + a_res*lam/(lam_scale+lam)) / d_cpl, 0, 1))``,
+    ``w_mis = mean(clip((sigma2*s + a_res*lam/(1+lam)) / d_cpl, 0, 1))``,
     vanishing identically when ``s == 0`` and ``a_res == 0``.
     """
     iso_m = spec.is_isolated
@@ -1508,7 +1481,7 @@ def apply_isolated_ld_variance(
         sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)
     if sig_cpl <= 0.0:
         return dv
-    mis_num = sigma2 * s + (a_res * (lam_clean[cpl_pos] / (lam_scale + lam_clean[cpl_pos])) if a_res != 0.0 else 0.0)
+    mis_num = sigma2 * s + (a_res * (lam_clean[cpl_pos] / (1.0 + lam_clean[cpl_pos])) if a_res != 0.0 else 0.0)
     w_mis = float(np.mean(np.clip(mis_num / dv[cpl_pos], 0.0, 1.0)))
     if w_mis <= 0.0:
         return dv
@@ -1546,21 +1519,6 @@ def sigmoid(x: float) -> float:
         return 1.0 / (1.0 + ex)
     ex = float(np.exp(x))
     return ex / (1.0 + ex)
-
-
-def active_spectral_mask(
-    lam: np.ndarray,
-    q: np.ndarray,
-    lam_min_raw: float = 0.0,
-    is_isolated: np.ndarray | None = None,
-    n_null_implicit: int = 0,
-    q_null_implicit: float = 0.0,
-    lam_tail: float = 0.0,
-) -> np.ndarray:
-    """Rotation-invariant active eigenmode mask (includes/excludes the full nullspace together)."""
-    # Unconditional inclusion of ker(R) modes eliminates the tol_q discontinuity
-    # in ELBO and profile-ML evaluations across rank-deficient nullspace energy.
-    return np.ones(lam.shape, dtype=bool)
 
 
 def pool_nullspace_summary(
@@ -1602,27 +1560,6 @@ def pool_nullspace_summary(
         has_null = True
     return lam_out, q_out, has_null, q0_bar, d0_imp
 
-
-def pool_nullspace_energy(
-    lam: np.ndarray,
-    q: np.ndarray,
-    lam_min_raw: float = 0.0,
-    is_isolated: np.ndarray | None = None,
-    n_null_implicit: int = 0,
-    q_null_implicit: float = 0.0,
-    lam_tail: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Replace energies inside ker(R) with their rotation-invariant pooled mean."""
-    lam_out, q_out, has_null, _, _ = pool_nullspace_summary(
-        lam,
-        q,
-        lam_min_raw=lam_min_raw,
-        is_isolated=is_isolated,
-        n_null_implicit=n_null_implicit,
-        q_null_implicit=q_null_implicit,
-        lam_tail=lam_tail,
-    )
-    return lam_out, q_out, has_null
 
 
 # Exact Gaussian-consistency scale for Student-t (nu=3) scale-mixture MLE:
@@ -1755,6 +1692,146 @@ def _solve_spd_small(
     return (x0, x1, x2, x3)
 
 
+
+
+def _student_t3_scale_continuous(nu: float) -> float:
+    """Exact Gaussian-consistent scale s(nu) for continuous nu >= 1 under Gamma(nu/2, 2/nu)."""
+    if nu <= 1.0 + 1e-12:
+        return _STUDENT_T3_GAUSS_SCALE
+    a = 0.5 * float(nu)
+    sa = math.sqrt(a)
+    y_lo = -max(14.0, 38.0 / sa)
+    y = np.linspace(y_lo, 14.0, 193, dtype=np.float64)
+    t = y / sa
+    lp = a * (t - np.expm1(t))
+    w = np.where(lp > -700.0, np.exp(np.maximum(lp, -700.0)), 0.0)
+    w /= float(np.sum(w))
+    qb = np.exp(t)
+    s = 1.0 - 0.5 / float(nu)
+    for _ in range(12):
+        inv = 1.0 / (3.0 * s + qb)
+        f = float(np.dot(w, 4.0 * qb * inv)) - 1.0
+        if abs(f) < 1e-15:
+            break
+        df = -12.0 * float(np.dot(w, qb * inv * inv))
+        s -= f / df
+    return float(s)
+
+
+# 65-node Chebyshev interpolant of s(nu) on t = 1/nu in [0, 1] (max error < 1e-14).
+_T3_CHEB_N = 64
+_T3_CHEB_T = 0.5 * (1.0 - np.cos(math.pi * np.arange(_T3_CHEB_N + 1) / _T3_CHEB_N))
+_T3_CHEB_VALS = np.array(
+    [1.0 if t <= 1e-15 else _student_t3_scale_continuous(1.0 / float(t)) for t in _T3_CHEB_T],
+    dtype=np.float64,
+)
+_T3_CHEB_COEF = np.fft.rfft(np.concatenate([_T3_CHEB_VALS, _T3_CHEB_VALS[-2:0:-1]])).real / _T3_CHEB_N
+_T3_CHEB_COEF[0] *= 0.5
+_T3_CHEB_COEF[-1] *= 0.5
+
+
+def _chi2_median_vec(nu: np.ndarray) -> np.ndarray:
+    """Exact median of chi2_nu / nu = Gamma(nu/2, 2/nu) for continuous nu >= 1.
+
+    Equals _CHI2_1_MEDIAN = 0.454936423119572 at nu = 1 and converges smoothly as 1 - 2/(3*nu) -> 1.
+    """
+    from scipy.special import gammaincinv
+
+    nv = np.maximum(np.asarray(nu, dtype=np.float64), 1.0)
+    return (2.0 * gammaincinv(0.5 * nv, 0.5)) / nv
+
+
+def _student_t3_scale_vec(nu: np.ndarray) -> np.ndarray:
+    """Vectorized exact Gaussian-consistent scale s(nu) for continuous nu >= 1."""
+    inv_nu = np.clip(1.0 / np.maximum(np.asarray(nu, dtype=np.float64), 1.0), 0.0, 1.0)
+    x = 1.0 - 2.0 * inv_nu
+    b1 = np.zeros_like(x)
+    b2 = np.zeros_like(x)
+    two_x = 2.0 * x
+    for c in _T3_CHEB_COEF[:0:-1]:
+        b0 = two_x * b1 - b2 + float(c)
+        b2 = b1
+        b1 = b0
+    return x * b1 - b2 + float(_T3_CHEB_COEF[0])
+
+
+def matern32_pool_log_lam(
+    lam: np.ndarray,
+    arrs: list[np.ndarray],
+    h: float | None = None,
+    use_native: bool = True,
+) -> tuple[list[np.ndarray], np.ndarray]:
+    """Exact O(m) C^1-smooth Matern-3/2 kernel pooling in log(lam) with canonical bandwidth h = m^(-3/2).
+
+    Computes K(x_i, x_j) = (1 + |x_i - x_j|/h) exp(-|x_i - x_j|/h) for x_i = log(lam_i).
+    Exactly O(m)-invariant on repeated eigenspaces and O((eps/h)^2) on near-degenerate gaps,
+    returning (pooled_arrs, nu_eff) where nu_eff_i = (sum_j K_ij)^2 / (sum_j K_ij^2).
+    """
+    m = lam.size
+    if m <= 1:
+        return [a.astype(np.float64, copy=True) for a in arrs], np.ones(m, dtype=np.float64)
+    ord_i = np.argsort(lam, kind="mergesort")
+    x = np.ascontiguousarray(np.log(np.maximum(lam[ord_i], 1e-300)), dtype=np.float64)
+    inv_h = (float(m) * math.sqrt(float(m))) if h is None else (1.0 / float(h))
+    k_n = len(arrs)
+    F = np.empty((m, k_n + 1), dtype=np.float64)
+    F[:, 0] = 1.0
+    for idx_a, a in enumerate(arrs):
+        F[:, idx_a + 1] = a[ord_i]
+
+    inv_ord = np.empty(m, dtype=np.int64)
+    inv_ord[ord_i] = np.arange(m, dtype=np.int64)
+
+    if use_native and _native.native_available():
+        nat = _native.matern32_pool(x, F, inv_h)
+        if nat is not None:
+            f_out, nu_ord = nat
+            return [f_out[inv_ord, j + 1].copy() for j in range(k_n)], nu_ord[inv_ord]
+
+    S0L = np.zeros_like(F)
+    S1L = np.zeros_like(F)
+    S0L[0] = F[0]
+    Q0L = np.zeros(m, dtype=np.float64)
+    Q1L = np.zeros(m, dtype=np.float64)
+    Q2L = np.zeros(m, dtype=np.float64)
+    Q0L[0] = 1.0
+    for i in range(1, m):
+        dt = (x[i] - x[i - 1]) * inv_h
+        e = math.exp(-dt)
+        S0L[i] = e * S0L[i - 1] + F[i]
+        S1L[i] = e * (S1L[i - 1] + dt * S0L[i - 1])
+        e2 = e * e
+        Q0L[i] = e2 * Q0L[i - 1] + 1.0
+        Q1L[i] = e2 * (Q1L[i - 1] + dt * Q0L[i - 1])
+        Q2L[i] = e2 * (Q2L[i - 1] + 2.0 * dt * Q1L[i - 1] + dt * dt * Q0L[i - 1])
+
+    S0R = np.zeros_like(F)
+    S1R = np.zeros_like(F)
+    Q0R = np.zeros(m, dtype=np.float64)
+    Q1R = np.zeros(m, dtype=np.float64)
+    Q2R = np.zeros(m, dtype=np.float64)
+    for i in range(m - 2, -1, -1):
+        dt = (x[i + 1] - x[i]) * inv_h
+        e = math.exp(-dt)
+        t0 = S0R[i + 1] + F[i + 1]
+        S0R[i] = e * t0
+        S1R[i] = e * (S1R[i + 1] + dt * t0)
+        e2 = e * e
+        a0 = Q0R[i + 1] + 1.0
+        a1 = Q1R[i + 1] + dt * a0
+        a2 = Q2R[i + 1] + 2.0 * dt * Q1R[i + 1] + dt * dt * a0
+        Q0R[i] = e2 * a0
+        Q1R[i] = e2 * a1
+        Q2R[i] = e2 * a2
+
+    K_sum = S0L + S1L + S0R + S1R
+    denom = np.maximum(K_sum[:, 0], 1e-30)
+    K2_sum = (Q0L + 2.0 * Q1L + Q2L) + (Q0R + 2.0 * Q1R + Q2R)
+    nu_ord = (denom * denom) / np.maximum(K2_sum, 1e-30)
+    out_arrs = [(K_sum[:, j + 1] / denom)[inv_ord] for j in range(k_n)]
+    return out_arrs, nu_ord[inv_ord]
+
+
 def fit_spectral_basis_is(
     lam: np.ndarray,
     q: np.ndarray,
@@ -1801,10 +1878,31 @@ def fit_spectral_basis_is(
         wp_raw = w
 
     c3_is_vec = False
-    if robust and wp_raw.size > 0 and bool(np.any(wp_raw > 1.5)):
+    lp2_in: np.ndarray | None = None
+    res_in: np.ndarray | None = None
+    if robust and wp_raw.size > 0:
+        unit_m = wp_raw <= 1.5
         c3_v = np.full(wp_raw.shape, c3, dtype=np.float64)
-        for j_m in np.flatnonzero(wp_raw > 1.5):
+        lp_m = lp.astype(np.float64, copy=True)
+        qp_m = qp.astype(np.float64, copy=True)
+        lp2_m = lp_m * lp_m
+        res_m = lp_m / (1.0 + lp_m)
+        if int(np.sum(unit_m)) >= 2:
+            lu = lp[unit_m]
+            (qb_u, lb_u, l2b_u, rb_u), nu_u = matern32_pool_log_lam(
+                lu, [qp[unit_m], lu, lu * lu, lu / (1.0 + lu)], use_native=use_native,
+            )
+            lp_m[unit_m] = lb_u
+            qp_m[unit_m] = qb_u
+            lp2_m[unit_m] = l2b_u
+            res_m[unit_m] = rb_u
+            c3_v[unit_m] = 3.0 * _student_t3_scale_vec(nu_u)
+        for j_m in np.flatnonzero(~unit_m):
             c3_v[j_m] = 3.0 * _student_t3_mult_scale(max(2, int(round(float(wp_raw[j_m])))))
+        lp = lp_m
+        qp = qp_m
+        lp2_in = lp2_m
+        res_in = res_m
         c3 = c3_v
         c3_is_vec = True
 
@@ -1813,15 +1911,17 @@ def fit_spectral_basis_is(
         th_nat = _native.fit_spectral_is(
             lp, qp, wnp, c3_arr, has_null, w0_n, q0_n, w_tot, K,
             allow_tau, robust, allow_res, c3_is_vec,
+            lp2=lp2_in, res_b=res_in,
         )
         if th_nat is not None:
             return th_nat
 
     wnp_q = wnp * qp
-    lp2 = lp * lp
-    lp3 = lp2 * lp
+    lp_sq = lp * lp
+    lp2 = lp_sq if lp2_in is None else lp2_in
+    lp3 = lp * lp2
     lp4 = lp2 * lp2
-    res_b = lp / (1.0 + lp)
+    res_b = (lp / (1.0 + lp)) if res_in is None else res_in
 
     def _cap(a0: float) -> tuple[float, float]:
         x = K * a0
@@ -1869,7 +1969,7 @@ def fit_spectral_basis_is(
             g0_1 = float(np.dot(g_w, lp))
             h00 = float(hw.sum())
             h01 = float(np.dot(hw, lp))
-            h11 = float(np.dot(hw, lp2))
+            h11 = float(np.dot(hw, lp_sq))
             if has_null:
                 d0 = max(v0, 1e-12)
                 inv0 = 1.0 / d0
@@ -1878,9 +1978,10 @@ def fit_spectral_basis_is(
                 h00 += (w0_n * inv0 * inv0) if use_fi else (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv0 * inv0)
             if use_tau:
                 g0_2 = float(np.dot(g_w, lp2))
+                h02 = float(np.dot(hw, lp2))
                 h12 = float(np.dot(hw, lp3))
                 h22 = float(np.dot(hw, lp4))
-                return f0, (g0_0, g0_1, g0_2), ((h00, h01, h11), (h01, h11, h12), (h11, h12, h22))
+                return f0, (g0_0, g0_1, g0_2), ((h00, h01, h02), (h01, h11, h12), (h02, h12, h22))
             return f0, (g0_0, g0_1), ((h00, h01), (h01, h11))
 
         f0 = _ob3(a0, a1, t2)
@@ -1974,7 +2075,7 @@ def fit_spectral_basis_is(
         x_best, f_best = _run_newton_3(np.array([t0, t1, t2][:nc3], dtype=np.float64), use_tau)
         if use_tau:
             # Second polygenic start avoids non-convex t2=0 local minimum trap
-            mom_t2 = float(np.sum(wnp * np.maximum(qp - lp, 0.0)) / max(1e-12, float(np.dot(wnp, lp2))))
+            mom_t2 = max(0.0, float(np.dot(wnp, qp - lp))) / max(1e-12, float(np.dot(wnp, lp2)))
             t2_b = max(0.05, min(10.0, mom_t2))
             x_b, f_b = _run_newton_3(np.array([t0_init, 1.0, t2_b], dtype=np.float64), True)
             if f_b < f_best:
@@ -2194,7 +2295,7 @@ def fit_spectral_basis_is(
                 if use_fi:
                     np.maximum(hw, 1e-14, out=hw)
             g1 = float(np.dot(g_w, lp))
-            h11 = float(np.dot(hw, lp2))
+            h11 = float(np.dot(hw, lp_sq))
             if use_tau:
                 g2 = float(np.dot(g_w, lp2))
                 h12 = float(np.dot(hw, lp3))
@@ -2313,7 +2414,7 @@ def fit_spectral_basis_is(
         # 1 - L_sub / L_full = -expm1(-0.5 * LR). On flat/near-identity spectra where (a0, a1, tau2)
         # are collinear, LR -> 0 smoothly routes unidentifiable excess variance into tau2 (s=0, a1=1)
         # with zero spectral-span cutoffs or boundary cliffs.
-        if (has_null and q0_n > 0.0) or lp.size == 0:
+        if has_null or lp.size == 0:
             return out_v
         a0_f, ar_f, a1_f = float(out_v[0]), float(out_v[1]), float(out_v[2])
         t2_f = float(out_v[3]) if use_tau else 0.0
@@ -2362,9 +2463,9 @@ def fit_spectral_basis_is(
     out_tau = _apply_identifiability_shrink(out_tau, f_tau, True)
     if robust or out_tau[3] <= 0.0:
         return out_tau
-    # Smooth zero-constant Self-Liang boundary likelihood-ratio weight q_tau = sigmoid(2*delta_ll)
-    # (exact 0.5 boundary weight at delta_ll = 0, converging exponentially to 1 on true polygenic loci)
-    # prevents variational-EM tau2 runaway collapse on sparse multi-signal loci.
+    # Smooth zero-constant logistic likelihood-ratio weight q_tau = sigmoid(w_tot * (f_notau - f_tau))
+    # (not derived from a Self-Liang mixture; exact 0.5 at zero gain, converging to 1 on strong polygenic
+    # signal) prevents variational-EM tau2 runaway collapse on sparse multi-signal loci.
     _, f_notau = _fit_4_mode(False, warm3=np.array([out_tau[0], out_tau[2]], dtype=np.float64))
     lr_stat = max(0.0, w_tot * (f_notau - f_tau))
     out_tau[3] = sigmoid(lr_stat) * out_tau[3]

@@ -51,7 +51,7 @@ def test_isolated_indefinite_ld_twin_reference_parity_and_null():
     lp = np.full(30, -math.log(30))
     lo = math.log(1.0 + spec.m_eff)
     fast = _finemap._run_ibss_fit(
-        spec, spec.U.T @ z, lp, lp, 1.0, 0.05, 0.1, np.ones(30, dtype=bool),
+        spec, spec.U.T @ z, lp, lp, 1.0, 0.05, 0.1,
         lo, 0.5, 30, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True,
     )
     qa = np.array([_spectral.sigmoid(lm - lo) for lm in fast["lbfs"]])[:, None]
@@ -65,12 +65,10 @@ def test_isolated_indefinite_ld_twin_reference_parity_and_null():
     assert len(r_null.credible_sets) == 0
 
 
-def test_pool_nullspace_and_active_mask_preserve_isolated_modes():
-    """pool_nullspace_energy and active_spectral_mask keep isolated modes at lam=1 under tol>=1."""
+def test_pool_nullspace_summary_preserves_isolated_modes():
+    """pool_nullspace_summary keeps isolated modes at lam=1 under indefinite coupled blocks."""
     R = _indefinite_mixed_ld(55)
     spec = _spectral.prepare_spectral_ld(R)
     q = np.ones(30, dtype=np.float64)
-    lam_p, _, _ = _spectral.pool_nullspace_energy(spec.lam, q, lam_min_raw=spec.lam_min_raw, is_isolated=spec.is_isolated)
-    act = _spectral.active_spectral_mask(lam_p, q, lam_min_raw=spec.lam_min_raw, is_isolated=spec.is_isolated)
+    lam_p, _, _, _, _ = _spectral.pool_nullspace_summary(spec.lam, q, lam_min_raw=spec.lam_min_raw, is_isolated=spec.is_isolated)
     assert np.all(lam_p[spec.is_isolated] == 1.0)
-    assert np.all(act[spec.is_isolated])

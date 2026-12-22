@@ -5,7 +5,6 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy.stats import norm, rankdata
 
 from . import _native
 from ._finemap import (
@@ -90,8 +89,8 @@ def _estimate_rho_overlap(
     with wm_{tk} * eb_t, where wm_{tk} = clip((sigma2_t * s_t) / d_{tk}, 0, 1) is the isotropic
     mismatch fraction and eb_t = E[||b_t||^2] / sigma2_t is the dimensionless posterior signal
     energy (0 on nulls; invariant under z -> c * z) plus a self-stopping greedy residual SER
-    probe on each trait's post-fit residual projected onto range(R_psd). Uses odd symmetrized signed van der Waerden
-    normal scores so the estimate is invariant to eigenvector sign flips and allele recoding,
+    probe on each trait's post-fit residual projected onto range(R_psd). Uses an exact O(m)-invariant,
+    C^infty ZCA-whitened SNP-space bivariate Student-t (nu=3) scatter M-estimator (Kent-Tyler 1991),
     with smooth mode weights 1 / (1 + wm_{tk} * eb_t) and conservative global attenuation
     1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
     """
@@ -144,7 +143,16 @@ def _estimate_rho_overlap(
         if not math.isfinite(e_mahal) or e_mahal <= 0.0:
             return e_fit
         snp_med = float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN
-        spec_med = float(np.median((u_cur * u_cur) / lp_pos)) / _CHI2_1_MEDIAN
+        pos_f = pos.astype(np.float64)
+        h_pos = spec.U2 @ pos_f
+        hp_m = h_pos > 1e-30 * max(1.0, float(np.max(h_pos)))
+        if np.any(hp_m):
+            v_mahal = np.zeros(lam.size, dtype=np.float64)
+            v_mahal[pos] = u_cur / np.sqrt(lp_pos)
+            y_mahal = (U @ v_mahal)[hp_m]
+            spec_med = float(np.median((y_mahal * y_mahal) / h_pos[hp_m])) / _CHI2_1_MEDIAN
+        else:
+            spec_med = snp_med
         s2_p = max(1e-12, min(snp_med, spec_med), max(0.0, s2_v - ar_v) * max(0.0, 1.0 - s_v))
         a_p = np.full(r_v.shape[0], 1.0 / s2_p, dtype=np.float64)
         e_add = 0.0
@@ -180,13 +188,46 @@ def _estimate_rho_overlap(
     if not math.isfinite(sw) or sw <= 3.0:
         return 0.0
 
-    # Symmetrized signed van der Waerden normal scores: odd in u, so q1_k * q2_k is
-    # invariant to arbitrary eigenvector sign flips and joint allele recoding.
-    q1 = np.sign(u1) * norm.ppf(0.5 + 0.5 * (rankdata(np.abs(u1)) - 0.5) / float(m))
-    q2 = np.sign(u2) * norm.ppf(0.5 + 0.5 * (rankdata(np.abs(u2)) - 0.5) / float(m))
+    # Exact O(m)-invariant, C^infty ZCA-whitened SNP-space bivariate Student-t (nu=3) scatter M-estimator.
+    # Under any rotation Q in O(m) within repeated or near-degenerate eigenspaces, Up @ (sw_k * u_t)
+    # is invariant to machine precision, odd under joint allele recoding, and globally convergent.
+    w_pos = np.maximum(w, 0.0)
+    sw_k = np.sqrt(w_pos)
+    w_full = np.zeros(lam.size, dtype=np.float64)
+    w_full[pos] = w_pos
+    h_w = spec.U2 @ w_full
+    hp_w = h_w > 1e-30 * max(1.0, float(np.max(h_w)))
+    if not np.any(hp_w):
+        return 0.0
+    inv_sh = 1.0 / np.sqrt(h_w[hp_w])
+    v1_full = np.zeros(lam.size, dtype=np.float64)
+    v2_full = np.zeros(lam.size, dtype=np.float64)
+    v1_full[pos] = sw_k * u1
+    v2_full[pos] = sw_k * u2
+    y1 = (U @ v1_full)[hp_w] * inv_sh
+    y2 = (U @ v2_full)[hp_w] * inv_sh
+    wn_p = h_w[hp_w] / float(np.sum(h_w[hp_w]))
+    c11 = y1 * y1
+    c22 = y2 * y2
+    c12 = y1 * y2
+    v1, v2, v12 = 1.0, 1.0, 0.0
+    for _ in range(40):
+        det = max(1e-24, v1 * v2 - v12 * v12)
+        mk = np.maximum((v2 * c11 - 2.0 * v12 * c12 + v1 * c22) / det, 0.0)
+        wt = wn_p * (5.0 / (3.0 + mk))
+        swt = float(np.sum(wt))
+        if swt <= 1e-24:
+            break
+        wt /= swt
+        nv1 = max(1e-12, float(np.dot(wt, c11)))
+        nv2 = max(1e-12, float(np.dot(wt, c22)))
+        nv12 = float(np.dot(wt, c12))
+        if max(abs(nv1 - v1) / max(1.0, v1), abs(nv2 - v2) / max(1.0, v2), abs(nv12 - v12) / math.sqrt(nv1 * nv2)) < 1e-13:
+            v1, v2, v12 = nv1, nv2, nv12
+            break
+        v1, v2, v12 = nv1, nv2, nv12
     wn = w / sw
-    den = math.sqrt(max(1e-24, float(np.sum(wn * q1 * q1) * np.sum(wn * q2 * q2))))
-    rho_raw = float(np.clip(float(np.sum(wn * q1 * q2)) / den, -0.95, 0.95))
+    rho_raw = float(np.clip(v12 / math.sqrt(max(1e-24, v1 * v2)), -0.95, 0.95))
 
     # Continuous Fisher-z James-Stein positive-part shrinkage (Var(z_F) = 1 / (sw - 3),
     # smoothly zero for sw <= 3 with no arbitrary mode-count cutoff) times conservative
@@ -561,21 +602,31 @@ def _select_best_pair(
     pair_entries: list[tuple[np.ndarray, np.ndarray]],
     log_priors: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Select the component pair with highest PP.H4 (ties broken by highest non-null evidence)."""
-    best_pp = None
-    best_lbf5 = None
-    best_jh4 = None
-    best_key = (-1.0, -np.inf)
+    """Select the component pair with highest H4 log-odds (ties broken by non-null log-odds,
+    and exact symmetric ties averaged uniformly for role-swap & SNP-permutation invariance)."""
+    scored: list[tuple[float, float, np.ndarray, np.ndarray, np.ndarray]] = []
+    best_lo_h4 = -np.inf
     for lbf5, jh4 in pair_entries:
-        post = softmax_1d(log_priors + lbf5)
-        key = (float(post[4]), float(1.0 - post[0]))
-        if key > best_key:
-            best_key = key
-            best_pp = post
-            best_lbf5 = lbf5
-            best_jh4 = jh4
-    assert best_pp is not None and best_lbf5 is not None and best_jh4 is not None
-    return best_pp, best_lbf5, best_jh4
+        lp = log_priors + lbf5
+        lo_h4 = float(lp[4] - logsumexp_1d(lp[:4]))
+        lo_nn = float(logsumexp_1d(lp[1:]) - lp[0])
+        scored.append((lo_h4, lo_nn, softmax_1d(lp), lbf5, jh4))
+        if lo_h4 > best_lo_h4:
+            best_lo_h4 = lo_h4
+    tol_h4 = 1e-12 * max(1.0, abs(best_lo_h4)) if math.isfinite(best_lo_h4) else 0.0
+    h4_tied = [item for item in scored if (item[0] == best_lo_h4 or abs(item[0] - best_lo_h4) <= tol_h4)]
+    best_lo_nn = max(item[1] for item in h4_tied)
+    tol_nn = 1e-12 * max(1.0, abs(best_lo_nn)) if math.isfinite(best_lo_nn) else 0.0
+    tied = [item for item in h4_tied if (item[1] == best_lo_nn or abs(item[1] - best_lo_nn) <= tol_nn)]
+    if len(tied) == 1:
+        _, _, post, lbf5, jh4 = tied[0]
+        return post, lbf5, jh4
+    n_t = float(len(tied))
+    post_avg = sum(item[2] for item in tied) / n_t
+    lbf5_avg = sum(item[3] for item in tied) / n_t
+    norm_jh4 = [item[4] - logsumexp_1d(item[4]) for item in tied]
+    jh4_avg = np.logaddexp.reduce(norm_jh4) - math.log(n_t)
+    return post_avg, lbf5_avg, jh4_avg
 
 
 def _safe_lbf_diag(lbf5: np.ndarray, n_pairs: int, rho_est: bool) -> dict[str, Any]:
@@ -609,6 +660,9 @@ def coloc(
 
     Parameters
     ----------
+    n1, n2 : float | None, optional
+        Optional GWAS sample sizes, validated and recorded in ``diagnostics`` for provenance
+        (colocalization operates directly on standardized z-scores).
     p1_per_snp : float, default 1e-4
         Declared single-locus per-SNP prior rate for a trait having an active signal
         (locus prior ``p1 = p2 = clip(p * p1_per_snp, 1e-3, 0.25)``). Non-identifiable
@@ -741,6 +795,8 @@ def coloc_batch(
     all_rhos: list[float] = []
     all_rho_est: list[bool] = []
     for z1_a, z2_a, spec1, spec2, f1, f2, rho_ov, z1_c, z2_c in prepared:
+        # coloc_batch learns locus-level EM priors (pi_0..pi_4) directly over each locus's
+        # selected pair posteriors, so standalone per-pair n_pairs division is not applied here.
         entries, rho, _ = _compute_pair_components(
             z1_a, z2_a, spec1, spec2, f1, f2, rho_ov, v_alt1=v_alt1, v_alt2=v_alt2,
             backend=be, n_threads=n_threads, z1_clean=z1_c, z2_clean=z2_c,

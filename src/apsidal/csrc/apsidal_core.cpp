@@ -144,6 +144,8 @@ struct SpectralISCtx {
     const double* qp;
     const double* wnp;
     const double* c3;
+    const double* lp2_p;
+    const double* res_p;
     int32_t m;
     bool has_null;
     double w0_n;
@@ -154,6 +156,12 @@ struct SpectralISCtx {
 
     inline double c3_at(int32_t k) const {
         return c3_is_vec ? c3[k] : c3[0];
+    }
+    inline double lk2_at(int32_t k) const {
+        return lp2_p ? lp2_p[k] : (lp[k] * lp[k]);
+    }
+    inline double res_at(int32_t k) const {
+        return res_p ? res_p[k] : (lp[k] / (1.0 + lp[k]));
     }
 
     inline void cap(double a0, double& c_out, double& dc_out) const {
@@ -169,14 +177,14 @@ struct SpectralISCtx {
         if (!robust) {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                double d = v0 + v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                double d = v0 + v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
                 if (d < 1e-12) d = 1e-12;
                 f0 += wnp[k] * (std::log(d) + qp[k] / d);
             }
         } else {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                double d = v0 + v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                double d = v0 + v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
                 if (d < 1e-12) d = 1e-12;
                 const double c3k = c3_at(k);
                 f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
@@ -193,11 +201,11 @@ struct SpectralISCtx {
              double& f0_out, double g_out[4], double H_out[4][4]) const {
         double f0 = 0.0;
         double g0 = 0.0, g1 = 0.0, g2 = 0.0;
-        double h00 = 0.0, h01 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
+        double h00 = 0.0, h01 = 0.0, h02 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
         if (!robust) {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                const double lk2 = lk * lk;
+                const double lk2 = lk2_at(k);
                 const double qk = qp[k];
                 const double wk = wnp[k];
                 double d = v0 + v1 * lk + (use_tau ? v2 * lk2 : 0.0);
@@ -211,9 +219,10 @@ struct SpectralISCtx {
                 g1 += gw * lk;
                 h00 += hw;
                 h01 += hw * lk;
-                h11 += hw * lk2;
+                h11 += hw * lk * lk;
                 if (use_tau) {
                     g2 += gw * lk2;
+                    h02 += hw * lk2;
                     h12 += hw * lk2 * lk;
                     h22 += hw * lk2 * lk2;
                 }
@@ -221,7 +230,7 @@ struct SpectralISCtx {
         } else {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                const double lk2 = lk * lk;
+                const double lk2 = lk2_at(k);
                 const double qk = qp[k];
                 const double wk = wnp[k];
                 const double c3k = c3_at(k);
@@ -239,9 +248,10 @@ struct SpectralISCtx {
                 g1 += gw * lk;
                 h00 += hw;
                 h01 += hw * lk;
-                h11 += hw * lk2;
+                h11 += hw * lk * lk;
                 if (use_tau) {
                     g2 += gw * lk2;
+                    h02 += hw * lk2;
                     h12 += hw * lk2 * lk;
                     h22 += hw * lk2 * lk2;
                 }
@@ -257,9 +267,9 @@ struct SpectralISCtx {
         }
         f0_out = f0;
         g_out[0] = g0; g_out[1] = g1; g_out[2] = g2; g_out[3] = 0.0;
-        H_out[0][0] = h00; H_out[0][1] = h01; H_out[0][2] = h11; H_out[0][3] = 0.0;
+        H_out[0][0] = h00; H_out[0][1] = h01; H_out[0][2] = h02; H_out[0][3] = 0.0;
         H_out[1][0] = h01; H_out[1][1] = h11; H_out[1][2] = h12; H_out[1][3] = 0.0;
-        H_out[2][0] = h11; H_out[2][1] = h12; H_out[2][2] = h22; H_out[2][3] = 0.0;
+        H_out[2][0] = h02; H_out[2][1] = h12; H_out[2][2] = h22; H_out[2][3] = 0.0;
         H_out[3][0] = 0.0; H_out[3][1] = 0.0; H_out[3][2] = 0.0; H_out[3][3] = 0.0;
     }
 
@@ -344,7 +354,7 @@ struct SpectralISCtx {
             double num0 = 0.0, den0 = 0.0, num1 = 0.0, den1 = 0.0, num2 = 0.0, den2 = 0.0;
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                const double lk2 = lk * lk;
+                const double lk2 = lk2_at(k);
                 const double qk = qp[k];
                 const double wk = wnp[k];
                 double d = t0 + t1 * lk + (use_tau ? t2 * lk2 : 0.0);
@@ -377,10 +387,10 @@ struct SpectralISCtx {
             double num_m = 0.0, den_m = 0.0;
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                num_m += wnp[k] * std::max(qp[k] - lk, 0.0);
-                den_m += wnp[k] * lk * lk;
+                num_m += wnp[k] * (qp[k] - lk);
+                den_m += wnp[k] * lk2_at(k);
             }
-            const double mom_t2 = num_m / std::max(1e-12, den_m);
+            const double mom_t2 = std::max(0.0, num_m) / std::max(1e-12, den_m);
             const double t2_b = std::max(0.05, std::min(10.0, mom_t2));
             double xb[3], fb;
             if (!run_newton_3(t0_init, 1.0, t2_b, true, xb, fb)) return false;
@@ -400,16 +410,16 @@ struct SpectralISCtx {
         if (!robust) {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                const double rb = lk / (1.0 + lk);
-                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk * lk : 0.0);
+                const double rb = res_at(k);
+                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk2_at(k) : 0.0);
                 if (d < 1e-12) d = 1e-12;
                 f0 += wnp[k] * (std::log(d) + qp[k] / d);
             }
         } else {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                const double rb = lk / (1.0 + lk);
-                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk * lk : 0.0);
+                const double rb = res_at(k);
+                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk2_at(k) : 0.0);
                 if (d < 1e-12) d = 1e-12;
                 const double c3k = c3_at(k);
                 f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
@@ -436,8 +446,8 @@ struct SpectralISCtx {
         double h22 = 0.0, h23 = 0.0, h33 = 0.0;
         for (int32_t k = 0; k < m; ++k) {
             const double lk = lp[k];
-            const double lk2 = lk * lk;
-            const double rb = lk / (1.0 + lk);
+            const double lk2 = lk2_at(k);
+            const double rb = res_at(k);
             const double lg = lk + v1c * rb;
             const double qk = qp[k];
             const double wk = wnp[k];
@@ -516,7 +526,7 @@ struct SpectralISCtx {
             const double lk = lp[k];
             const double qk = qp[k];
             const double wk = wnp[k];
-            double d3 = a0_3 + a1_3 * lk + (use_tau ? t2_3 * lk * lk : 0.0);
+            double d3 = a0_3 + a1_3 * lk + (use_tau ? t2_3 * lk2_at(k) : 0.0);
             if (d3 < 1e-12) d3 = 1e-12;
             const double inv3 = 1.0 / d3;
             double gw3;
@@ -526,7 +536,7 @@ struct SpectralISCtx {
                 const double qd3 = qk * inv3;
                 gw3 = wk * inv3 * (1.0 - 4.0 * qd3 / (c3_at(k) + qd3));
             }
-            dir_res += gw3 * (sc_res * (lk / (1.0 + lk)));
+            dir_res += gw3 * (sc_res * res_at(k));
         }
         if (dir_res >= 0.0) {
             out_th[0] = a0_3; out_th[1] = 0.0; out_th[2] = a1_3; out_th[3] = t2_3;
@@ -618,14 +628,14 @@ struct SpectralISCtx {
         if (!robust) {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                double d = v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                double d = v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
                 if (d < 1e-12) d = 1e-12;
                 f0 += wnp[k] * (std::log(d) + qp[k] / d);
             }
         } else {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                double d = v1 * lk + (use_tau ? v2 * lk * lk : 0.0);
+                double d = v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
                 if (d < 1e-12) d = 1e-12;
                 const double c3k = c3_at(k);
                 f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
@@ -642,7 +652,7 @@ struct SpectralISCtx {
         if (!robust) {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                const double lk2 = lk * lk;
+                const double lk2 = lk2_at(k);
                 const double qk = qp[k];
                 const double wk = wnp[k];
                 double d = v1 * lk + (use_tau ? v2 * lk2 : 0.0);
@@ -653,7 +663,7 @@ struct SpectralISCtx {
                 const double gw = wk * (inv - qk * inv2);
                 const double hw = use_fi ? (wk * inv2) : (wk * (2.0 * qk * inv - 1.0) * inv2);
                 g1 += gw * lk;
-                h11 += hw * lk2;
+                h11 += hw * lk * lk;
                 if (use_tau) {
                     g2 += gw * lk2;
                     h12 += hw * lk2 * lk;
@@ -663,7 +673,7 @@ struct SpectralISCtx {
         } else {
             for (int32_t k = 0; k < m; ++k) {
                 const double lk = lp[k];
-                const double lk2 = lk * lk;
+                const double lk2 = lk2_at(k);
                 const double qk = qp[k];
                 const double wk = wnp[k];
                 const double c3k = c3_at(k);
@@ -678,7 +688,7 @@ struct SpectralISCtx {
                 double hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
                 if (use_fi && hw < 1e-14) hw = 1e-14;
                 g1 += gw * lk;
-                h11 += hw * lk2;
+                h11 += hw * lk * lk;
                 if (use_tau) {
                     g2 += gw * lk2;
                     h12 += hw * lk2 * lk;
@@ -767,14 +777,14 @@ struct SpectralISCtx {
             if (!robust) {
                 for (int32_t k = 0; k < m; ++k) {
                     const double lk = lp[k];
-                    double d = lk + v2 * lk * lk;
+                    double d = lk + v2 * lk2_at(k);
                     if (d < 1e-12) d = 1e-12;
                     f0 += wnp[k] * (std::log(d) + qp[k] / d);
                 }
             } else {
                 for (int32_t k = 0; k < m; ++k) {
                     const double lk = lp[k];
-                    double d = lk + v2 * lk * lk;
+                    double d = lk + v2 * lk2_at(k);
                     if (d < 1e-12) d = 1e-12;
                     const double c3k = c3_at(k);
                     f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
@@ -791,7 +801,7 @@ struct SpectralISCtx {
             if (!robust) {
                 for (int32_t k = 0; k < m; ++k) {
                     const double lk = lp[k];
-                    const double lk2 = lk * lk;
+                    const double lk2 = lk2_at(k);
                     const double lk4 = lk2 * lk2;
                     const double qk = qp[k];
                     const double wk = wnp[k];
@@ -808,7 +818,7 @@ struct SpectralISCtx {
             } else {
                 for (int32_t k = 0; k < m; ++k) {
                     const double lk = lp[k];
-                    const double lk2 = lk * lk;
+                    const double lk2 = lk2_at(k);
                     const double lk4 = lk2 * lk2;
                     const double qk = qp[k];
                     const double wk = wnp[k];
@@ -850,7 +860,7 @@ struct SpectralISCtx {
     }
 
     bool apply_identifiability_shrink(double th[4], double f_full, double w_tot, bool use_tau) const {
-        if ((has_null && q0_n > 0.0) || m == 0) {
+        if ((has_null) || m == 0) {
             return true;
         }
         const double a0_f = th[0];
@@ -1210,11 +1220,76 @@ void apsidal_csr_cheb_step_f64(
 
 // Fused exact Itakura-Saito / Student-t3 spectral basis MLE (returns 0 on exact convergence,
 // 1 if Python L-BFGS-B fallback should be invoked).
-int32_t apsidal_fit_spectral_is_f64(
+int32_t apsidal_matern32_pool_f64(
+    const double* __restrict__ x_sorted,
+    const double* __restrict__ f_in,
+    int32_t m,
+    int32_t n_cols,
+    double inv_h,
+    double* __restrict__ f_out,
+    double* __restrict__ nu_out
+) {
+    if (m <= 0 || n_cols <= 0) return 0;
+    const int32_t nc = n_cols;
+    std::vector<double> s0l((size_t)m * nc, 0.0), s1l((size_t)m * nc, 0.0);
+    std::vector<double> s0r((size_t)m * nc, 0.0), s1r((size_t)m * nc, 0.0);
+    std::vector<double> q0l(m, 0.0), q1l(m, 0.0), q2l(m, 0.0);
+    std::vector<double> q0r(m, 0.0), q1r(m, 0.0), q2r(m, 0.0);
+
+    for (int32_t c = 0; c < nc; ++c) s0l[c] = f_in[c];
+    q0l[0] = 1.0;
+    for (int32_t i = 1; i < m; ++i) {
+        const double dt = (x_sorted[i] - x_sorted[i - 1]) * inv_h;
+        const double e = std::exp(-dt);
+        const double e2 = e * e;
+        const size_t cur = (size_t)i * nc;
+        const size_t prv = (size_t)(i - 1) * nc;
+        for (int32_t c = 0; c < nc; ++c) {
+            s0l[cur + c] = e * s0l[prv + c] + f_in[cur + c];
+            s1l[cur + c] = e * (s1l[prv + c] + dt * s0l[prv + c]);
+        }
+        q0l[i] = e2 * q0l[i - 1] + 1.0;
+        q1l[i] = e2 * (q1l[i - 1] + dt * q0l[i - 1]);
+        q2l[i] = e2 * (q2l[i - 1] + 2.0 * dt * q1l[i - 1] + dt * dt * q0l[i - 1]);
+    }
+    for (int32_t i = m - 2; i >= 0; --i) {
+        const double dt = (x_sorted[i + 1] - x_sorted[i]) * inv_h;
+        const double e = std::exp(-dt);
+        const double e2 = e * e;
+        const size_t cur = (size_t)i * nc;
+        const size_t nxt = (size_t)(i + 1) * nc;
+        for (int32_t c = 0; c < nc; ++c) {
+            const double t0 = s0r[nxt + c] + f_in[nxt + c];
+            s0r[cur + c] = e * t0;
+            s1r[cur + c] = e * (s1r[nxt + c] + dt * t0);
+        }
+        const double a0 = q0r[i + 1] + 1.0;
+        const double a1 = q1r[i + 1] + dt * a0;
+        const double a2 = q2r[i + 1] + 2.0 * dt * q1r[i + 1] + dt * dt * a0;
+        q0r[i] = e2 * a0;
+        q1r[i] = e2 * a1;
+        q2r[i] = e2 * a2;
+    }
+    for (int32_t i = 0; i < m; ++i) {
+        const size_t cur = (size_t)i * nc;
+        const double denom = std::max(s0l[cur] + s1l[cur] + s0r[cur] + s1r[cur], 1e-30);
+        const double inv_d = 1.0 / denom;
+        for (int32_t c = 0; c < nc; ++c) {
+            f_out[cur + c] = (s0l[cur + c] + s1l[cur + c] + s0r[cur + c] + s1r[cur + c]) * inv_d;
+        }
+        const double k2s = std::max((q0l[i] + 2.0 * q1l[i] + q2l[i]) + (q0r[i] + 2.0 * q1r[i] + q2r[i]), 1e-30);
+        nu_out[i] = (denom * denom) / k2s;
+    }
+    return 0;
+}
+
+static int32_t fit_spectral_is_impl(
     const double* __restrict__ lp,
     const double* __restrict__ qp,
     const double* __restrict__ wnp,
     const double* __restrict__ c3,
+    const double* __restrict__ lp2_p,
+    const double* __restrict__ res_p,
     int32_t m,
     int32_t has_null_i,
     double w0_n,
@@ -1228,7 +1303,7 @@ int32_t apsidal_fit_spectral_is_f64(
     double* __restrict__ out_th
 ) {
     SpectralISCtx ctx{
-        lp, qp, wnp, c3, m,
+        lp, qp, wnp, c3, lp2_p, res_p, m,
         has_null_i != 0, w0_n, q0_n, K,
         robust_i != 0, c3_is_vec_i != 0
     };
@@ -1271,6 +1346,54 @@ int32_t apsidal_fit_spectral_is_f64(
     out_th[2] = th_tau[2];
     out_th[3] = sigmoid_f64(lr_stat) * th_tau[3];
     return 0;
+}
+
+int32_t apsidal_fit_spectral_is_f64(
+    const double* __restrict__ lp,
+    const double* __restrict__ qp,
+    const double* __restrict__ wnp,
+    const double* __restrict__ c3,
+    int32_t m,
+    int32_t has_null_i,
+    double w0_n,
+    double q0_n,
+    double w_tot,
+    double K,
+    int32_t allow_tau_i,
+    int32_t robust_i,
+    int32_t allow_res_i,
+    int32_t c3_is_vec_i,
+    double* __restrict__ out_th
+) {
+    return fit_spectral_is_impl(
+        lp, qp, wnp, c3, nullptr, nullptr, m, has_null_i, w0_n, q0_n, w_tot, K,
+        allow_tau_i, robust_i, allow_res_i, c3_is_vec_i, out_th
+    );
+}
+
+int32_t apsidal_fit_spectral_is_basis_f64(
+    const double* __restrict__ lp,
+    const double* __restrict__ qp,
+    const double* __restrict__ wnp,
+    const double* __restrict__ c3,
+    const double* __restrict__ lp2_p,
+    const double* __restrict__ res_p,
+    int32_t m,
+    int32_t has_null_i,
+    double w0_n,
+    double q0_n,
+    double w_tot,
+    double K,
+    int32_t allow_tau_i,
+    int32_t robust_i,
+    int32_t allow_res_i,
+    int32_t c3_is_vec_i,
+    double* __restrict__ out_th
+) {
+    return fit_spectral_is_impl(
+        lp, qp, wnp, c3, lp2_p, res_p, m, has_null_i, w0_n, q0_n, w_tot, K,
+        allow_tau_i, robust_i, allow_res_i, c3_is_vec_i, out_th
+    );
 }
 
 // Single-pass zero-allocation dense LD validation.
@@ -1381,56 +1504,6 @@ void apsidal_coloc_h3_rows_f64(
             }
             out_row_lse[i] = mx + std::log(acc);
         }
-    }
-}
-
-// Exact Gaussian profile-ML grid evaluation for Sigma = sigma2*((1-s)*R + s*I + g*R^2)
-// subject to sigma2 * (1 - s) >= 1. Disjoint-slice parallelism over flattened grid cells.
-void apsidal_spectral_grid_f64(
-    const double* lam,
-    const double* qa,
-    int32_t m,
-    const double* s_vals,
-    int32_t ns,
-    const double* g_vals,
-    int32_t ng,
-    double* out_s2,
-    double* out_nll,
-    int32_t n_threads
-) {
-    const int32_t total = ns * ng;
-    if (m <= 0 || total <= 0) {
-        return;
-    }
-    const double inv_m = 1.0 / static_cast<double>(m);
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && total >= 8)
-#else
-    (void)n_threads;
-#endif
-    for (int32_t flat = 0; flat < total; ++flat) {
-        const int32_t si = flat / ng;
-        const int32_t gi = flat % ng;
-        const double sv = s_vals[si];
-        const double gv = g_vals[gi];
-        const double one_m_s = 1.0 - sv;
-        double sum_log = 0.0;
-        double sum_rk = 0.0;
-        for (int32_t k = 0; k < m; ++k) {
-            const double lk = lam[k];
-            double gk = one_m_s * lk + sv + gv * lk * lk;
-            if (gk < 1e-12) {
-                gk = 1e-12;
-            }
-            sum_log += std::log(gk);
-            sum_rk += qa[k] / gk;
-        }
-        const double ratio = sum_rk * inv_m;
-        const double s2_floor = 1.0 / ((one_m_s > 1e-3) ? one_m_s : 1e-3);
-        const double s2 = (ratio > s2_floor) ? ratio : s2_floor;
-        out_s2[flat] = s2;
-        out_nll[flat] = sum_log * inv_m + std::log(s2) + ratio / s2;
     }
 }
 

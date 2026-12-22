@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.6.0"
+    assert apsidal.__version__ == "0.7.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -165,7 +165,7 @@ def test_twin_reference_parity():
         lp = np.full(p, -math.log(p))
         lo = math.log(1.0 + spec.m_eff)
         fast = _finemap._run_ibss_fit(
-            spec, uz, lp, lp, 1.0, s, t2, np.ones(p, dtype=bool),
+            spec, uz, lp, lp, 1.0, s, t2,
             lo, 0.5, p, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True,
         )
         assert len(fast["alphas"]) == ref["n_components"], label
@@ -203,13 +203,6 @@ def test_native_cpp_bit_identity_if_built():
     r1 = _native.coloc_h3_rows(m11, m22, s1, s2, lp1, lp1, A12, idx, idx, 5.0, 1)
     r8 = _native.coloc_h3_rows(m11, m22, s1, s2, lp1, lp1, A12, idx, idx, 5.0, 8)
     assert np.array_equal(r1, r8)
-    lam = rng.uniform(0.01, 20.0, 150)
-    qa = rng.exponential(1.0, 150)
-    sv = np.geomspace(1e-5, 0.99, 14)
-    gv = np.concatenate(([0.0], np.geomspace(1e-5, 100.0, 11)))
-    s1_g, n1_g = _native.spectral_grid_gauss(lam, qa, sv, gv, 1)
-    s8_g, n8_g = _native.spectral_grid_gauss(lam, qa, sv, gv, 8)
-    assert np.array_equal(s1_g, s8_g) and np.array_equal(n1_g, n8_g)
 
     from apsidal._finemap import _SER_U13, _SER_U25
     c_ser = rng.normal(0.0, 2.5, 200)
@@ -307,12 +300,13 @@ def test_runtime_controls_validated_and_forwarded():
     with pytest.raises(ValueError):
         apsidal.finemap(z1, R, n_threads=0)
     if _native.native_available():
-        calls = {"ser": 0, "h3": 0, "sg": 0}
-        os_, oh_, og_ = _native.ser_grid, _native.coloc_h3_rows, _native.spectral_grid_gauss
+        calls = {"ser": 0, "h3": 0, "ss": 0, "fis": 0}
+        os_, oh_, oss_, ofis_ = _native.ser_grid, _native.coloc_h3_rows, _native.ser_step, _native.fit_spectral_is
         try:
             _native.ser_grid = lambda *a, **k: (calls.__setitem__("ser", calls["ser"] + 1) or os_(*a, **k))
             _native.coloc_h3_rows = lambda *a, **k: (calls.__setitem__("h3", calls["h3"] + 1) or oh_(*a, **k))
-            _native.spectral_grid_gauss = lambda *a, **k: (calls.__setitem__("sg", calls["sg"] + 1) or og_(*a, **k))
+            _native.ser_step = lambda *a, **k: (calls.__setitem__("ss", calls["ss"] + 1) or oss_(*a, **k))
+            _native.fit_spectral_is = lambda *a, **k: (calls.__setitem__("fis", calls["fis"] + 1) or ofis_(*a, **k))
             apsidal.finemap(z1, R, backend="numpy")
             apsidal.finemap_batch([{"z": z1, "R": R}], backend="numpy")
             apsidal.finemap_multi_ancestry([z1, z2], [R, R], backend="numpy")
@@ -320,8 +314,8 @@ def test_runtime_controls_validated_and_forwarded():
             apsidal.coloc_batch([{"z1": z1, "z2": z2, "R": R, "rho_overlap": 0.4}], backend="numpy")
             apsidal.coloc_multi([z1, z2], R, backend="numpy")
         finally:
-            _native.ser_grid, _native.coloc_h3_rows, _native.spectral_grid_gauss = os_, oh_, og_
-        assert calls == {"ser": 0, "h3": 0, "sg": 0}
+            _native.ser_grid, _native.coloc_h3_rows, _native.ser_step, _native.fit_spectral_is = os_, oh_, oss_, ofis_
+        assert calls == {"ser": 0, "h3": 0, "ss": 0, "fis": 0}
 
 
 def test_exits_validation_and_cache_key():
@@ -488,11 +482,11 @@ def test_isolated_variance_continuous_at_s_zero():
     spec = _spectral.prepare_spectral_ld(R)
     lp = np.full(60, -np.log(60))
     lo = float(np.log(1.0 + spec.m_eff))
-    r0 = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.5, 0.0, 0.5, np.ones(60, bool), lo, 0.5, 60, lock_noise_phase1=True, lock_noise_phase2=True)
-    re = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.5, 1e-12, 0.5, np.ones(60, bool), lo, 0.5, 60, lock_noise_phase1=True, lock_noise_phase2=True)
+    r0 = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.5, 0.0, 0.5, lo, 0.5, 60, lock_noise_phase1=True, lock_noise_phase2=True)
+    re = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.5, 1e-12, 0.5, lo, 0.5, 60, lock_noise_phase1=True, lock_noise_phase2=True)
     assert abs(max(r0["lbfs"]) - max(re["lbfs"])) < 1e-6
     ref = _reference.reference_finemap_fixed_noise(z, R, 1.0, 0.05, 0.0)
-    rf = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.0, 0.05, 0.0, np.ones(60, bool), lo, 0.5, 60, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True)
+    rf = _finemap._run_ibss_fit(spec, spec.U.T @ z, lp, lp, 1.0, 0.05, 0.0, lo, 0.5, 60, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True)
     qa = np.array([_spectral.sigmoid(lm - lo) for lm in rf["lbfs"]])[:, None]
     pf = 1.0 - np.prod(1.0 - qa * np.stack(rf["alphas"]), axis=0)
     assert float(np.max(np.abs(ref["pip"] - pf))) < 1e-11
@@ -672,7 +666,7 @@ def test_v030_isolated_twin_parity_and_recall():
     lp = np.full(p, -math.log(p))
     lo = math.log(1.0 + spec.m_eff)
     fast = _finemap._run_ibss_fit(
-        spec, spec.U.T @ z, lp, lp, 1.2, 0.05, 0.1, np.ones(p, dtype=bool),
+        spec, spec.U.T @ z, lp, lp, 1.2, 0.05, 0.1,
         lo, 0.5, p, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True,
     )
     qa = np.array([_spectral.sigmoid(lm - lo) for lm in fast["lbfs"]])[:, None]
@@ -786,9 +780,8 @@ def test_v030_nullspace_rotation_and_permutation_invariance():
     lam = np.array([0.0, 0.05, 2.0])
     q = np.array([1.0, 9.0, 4.0])
     q_rot = np.array([5.0, 5.0, 4.0])
-    act = np.array([True, True, True])
-    ll1 = _finemap._gauss_mle_ll(lam, q, act, lam_min_raw=-0.1)[0]
-    ll2 = _finemap._gauss_mle_ll(lam, q_rot, act, lam_min_raw=-0.1)[0]
+    ll1 = _finemap._gauss_mle_ll(lam, q, lam_min_raw=-0.1)[0]
+    ll2 = _finemap._gauss_mle_ll(lam, q_rot, lam_min_raw=-0.1)[0]
     assert abs(ll1 - ll2) < 1e-12
 
     rng = np.random.default_rng(77)
@@ -877,7 +870,7 @@ def test_v040_resolvent_twin_parity():
     lo = math.log(1.0 + sp.m_eff)
     for ar in (0.0, 0.15, 0.5):
         ref = _reference.reference_finemap_fixed_noise(z, R, sigma2=1.4, s=0.05, tau2=0.1, a_res=ar)
-        fast = _finemap._run_ibss_fit(sp, sp.U.T @ z, lp, lp, 1.4, 0.05, 0.1, np.ones(p, bool), lo, 0.5, p, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True, a_res_init=ar)
+        fast = _finemap._run_ibss_fit(sp, sp.U.T @ z, lp, lp, 1.4, 0.05, 0.1, lo, 0.5, p, max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True, a_res_init=ar)
         qa = np.array([_spectral.sigmoid(lm - lo) for lm in fast["lbfs"]])[:, None]
         pip_f = (1.0 - np.prod(1.0 - qa * np.stack(fast["alphas"]), axis=0)) if fast["alphas"] else np.zeros(p)
         assert float(np.max(np.abs(ref["pip"] - pip_f))) <= 1e-11
@@ -1275,17 +1268,16 @@ def test_v041_u1_bernoulli_kl_elbo_continuity():
     from apsidal import _finemap
 
     lam = np.array([2.0, 1.0, 0.5], dtype=np.float64)
-    active_m = np.ones(3, dtype=bool)
     q_spec = np.array([2.0, 1.0, 0.5], dtype=np.float64)
     d_vec = np.array([2.0, 1.0, 0.5], dtype=np.float64)
     log_odds = 3.86
 
-    base_elbo = _finemap._compute_exact_elbo(lam, active_m, q_spec, d_vec, [], [], log_odds, lbfs=[])
+    base_elbo = _finemap._compute_exact_elbo(lam, q_spec, d_vec, [], [], log_odds, lbfs=[])
     prev_val = None
     vals = {}
     for lbf_v in (0.0, 1e-4, 0.035, 1.0, 4.0, 20.0):
         val = _finemap._compute_exact_elbo(
-            lam, active_m, q_spec, d_vec, [lbf_v], [1.0 if lbf_v > 0.0 else 0.0], log_odds, lbfs=[lbf_v]
+            lam, q_spec, d_vec, [lbf_v], [1.0 if lbf_v > 0.0 else 0.0], log_odds, lbfs=[lbf_v]
         ) - base_elbo
         vals[lbf_v] = val
         if prev_val is not None:
@@ -1626,9 +1618,8 @@ def test_v050_reference_parity_rank_deficient_zero_null_energy():
     ref = reference_finemap_fixed_noise(z, R, 2.0, 0.5, 0.0, 0.0)
     sp_r = prepare_spectral_ld(R)
     lp_r = np.full(85, -np.log(85.0))
-    am_r = np.ones(sp_r.lam.size, dtype=bool)
     lpo_r = float(np.log1p(sp_r.m_eff))
-    fit = _run_ibss_fit(sp_r, sp_r.U.T @ z, lp_r, lp_r, 2.0, 0.5, 0.0, am_r, lpo_r, 0.5, 10, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0)
+    fit = _run_ibss_fit(sp_r, sp_r.U.T @ z, lp_r, lp_r, 2.0, 0.5, 0.0, lpo_r, 0.5, 10, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0)
     qa = 1.0 / (1.0 + np.exp(-np.clip(np.asarray(fit["lbfs"]) - lpo_r, -500.0, 500.0)))
     pip_f = 1.0 - np.prod(1.0 - qa[:, None] * np.stack(fit["alphas"], axis=0), axis=0) if fit["alphas"] else np.zeros(85)
     beta_f = np.sum(qa[:, None] * np.stack(fit["alphas"], axis=0) * np.stack(fit["mus"], axis=0), axis=0) if fit["alphas"] else np.zeros(85)
@@ -1649,11 +1640,10 @@ def test_v050_truncated_ld_zero_mismatch_elbo_continuity():
     rng = np.random.default_rng(11)
     z = rng.standard_normal(p) + 8.0 * Rb[:, 200] + 7.5 * Rb[:, 900]
     lp_t = np.full(p, -np.log(float(p)))
-    am_t = np.ones(spec.lam.size, dtype=bool)
     lpo_t = float(np.log1p(spec.m_eff))
     uz_t = spec.U.T @ z
-    f0 = _run_ibss_fit(spec, uz_t, lp_t, lp_t, 1.0, 0.0, 0.0, am_t, lpo_t, 0.5, 5, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0, tail_active_m=True)
-    f1 = _run_ibss_fit(spec, uz_t, lp_t, lp_t, 1.0, 1e-12, 0.0, am_t, lpo_t, 0.5, 5, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0, tail_active_m=True)
+    f0 = _run_ibss_fit(spec, uz_t, lp_t, lp_t, 1.0, 0.0, 0.0, lpo_t, 0.5, 5, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0)
+    f1 = _run_ibss_fit(spec, uz_t, lp_t, lp_t, 1.0, 1e-12, 0.0, lpo_t, 0.5, 5, max_phase1=None, lock_noise_phase1=True, lock_noise_phase2=True, use_native=False, z_vec=z, a_res_init=0.0)
     assert abs(f0["elbo"] - f1["elbo"]) < 1e-6, abs(f0["elbo"] - f1["elbo"])
     p0 = 1.0 - np.prod(1.0 - np.stack(f0["alphas"], axis=0), axis=0) if f0["alphas"] else np.zeros(p)
     p1 = 1.0 - np.prod(1.0 - np.stack(f1["alphas"], axis=0), axis=0) if f1["alphas"] else np.zeros(p)
@@ -1790,8 +1780,7 @@ def test_v050_a2b_w6_c0_zero_when_matched():
     R = _ar1(80, 0.7)
     spec = prepare_spectral_ld(R)
     lc = spec.lam.copy()
-    am = np.ones_like(lc, dtype=bool)
-    lh, lht, c0 = _effective_mean_spectrum(spec, lc, am, False, 1.0, 0.0, 0.05, 0.0, 2.0, 0.5)
+    lh, lht, c0 = _effective_mean_spectrum(spec, lc, 1.0, 0.0, 0.05, 0.0, 2.0, 0.5)
     assert c0 == 0.0 and lht == 0.0 and np.array_equal(lh, lc)
 
 def test_v050_coloc_background_variance_inflation_calibration():
@@ -2126,3 +2115,246 @@ def test_v060_row2_coloc_batch_smooth_conjugate_valt_shrinkage():
     cb_lo = apsidal.coloc_batch(pairs_lo, n_threads=1)
     assert cb_lo["diagnostics"]["v_alt1"] != 16.0
     assert math.isfinite(cb_lo["diagnostics"]["v_alt1"]) and cb_lo["diagnostics"]["v_alt1"] > 0.0
+
+# ==============================================================================
+# v0.7.0 Regression & Mutant-Verified Invariance / Audit Tests
+# ==============================================================================
+
+
+def test_v070_om_invariance_equicorr60_and_near_eps_and_coloc():
+    """O(m)-invariant Matern-3/2 pooling + ZCA Kent-Tyler overlap pass equicorr & near-eps (< 1e-10)."""
+    p = 60
+    R_eq = np.full((p, p), 0.4, dtype=np.float64)
+    np.fill_diagonal(R_eq, 1.0)
+    L_eq = np.linalg.cholesky(R_eq)
+
+    def unperm(v: np.ndarray, perm: np.ndarray) -> np.ndarray:
+        out = np.empty_like(v)
+        out[perm] = v
+        return out
+
+    # (1) Equicorr finemap with strong spike (fails ~0.9996 on v0.6.0)
+    rng = np.random.default_rng(0)
+    z1 = L_eq @ rng.standard_normal(p)
+    z1[0] += 8.0
+    r0 = apsidal.finemap(z1, R_eq, n_threads=1)
+    max_dpip = 0.0
+    for sd in range(6):
+        perm = np.random.default_rng(100 + sd).permutation(p)
+        rt = apsidal.finemap(z1[perm], R_eq[np.ix_(perm, perm)], n_threads=1)
+        max_dpip = max(max_dpip, float(np.max(np.abs(unperm(rt.pip, perm) - r0.pip))))
+    assert max_dpip < 1e-10, f"equicorr finemap max_dpip={max_dpip}"
+
+    # (2) Equicorr pure-null rho=0.5 coloc overlap invariance (fails ~0.053 on v0.6.0)
+    e1 = L_eq @ np.random.default_rng(1).standard_normal(p)
+    e2 = 0.5 * e1 + math.sqrt(0.75) * (L_eq @ np.random.default_rng(2).standard_normal(p))
+    c0 = apsidal.coloc(e1, e2, R_eq, n_threads=1)
+    max_drho = 0.0
+    for sd in range(6):
+        perm = np.random.default_rng(200 + sd).permutation(p)
+        ct = apsidal.coloc(e1[perm], e2[perm], R_eq[np.ix_(perm, perm)], n_threads=1)
+        max_drho = max(max_drho, abs(ct.rho_overlap - c0.rho_overlap))
+    assert max_drho < 1e-10, f"equicorr coloc max_drho={max_drho}"
+
+    # (3) Strictly distinct near-machine-epsilon gap (~3.33e-15) coloc invariance
+    vals, vecs = np.linalg.eigh(R_eq)
+    vals_c = vals.copy()
+    for i in range(p - 1):
+        vals_c[i] = 0.6 + (i - (p - 2) / 2.0) * 3.33e-15
+    R_c = (vecs * vals_c) @ vecs.T
+    R_c = 0.5 * (R_c + R_c.T)
+    dc = np.sqrt(np.diag(R_c))
+    R_c = R_c / np.outer(dc, dc)
+    np.fill_diagonal(R_c, 1.0)
+    z2 = L_eq @ np.random.default_rng(3).standard_normal(p)
+    z2[0] += 8.0
+    cc0 = apsidal.coloc(z1, z2, R_c, n_threads=1)
+    cn0 = apsidal.coloc(e1, e2, R_c, n_threads=1)
+    max_dh4 = max_drho_c = 0.0
+    for sd in range(6):
+        perm = np.random.default_rng(300 + sd).permutation(p)
+        Rp = R_c[np.ix_(perm, perm)]
+        cct = apsidal.coloc(z1[perm], z2[perm], Rp, n_threads=1)
+        cnt = apsidal.coloc(e1[perm], e2[perm], Rp, n_threads=1)
+        max_dh4 = max(max_dh4, abs(cct.pp_h4 - cc0.pp_h4))
+        max_drho_c = max(max_drho_c, abs(cnt.rho_overlap - cn0.rho_overlap))
+    assert max_dh4 < 1e-10 and max_drho_c < 1e-10, f"near-eps max_dh4={max_dh4}, max_drho={max_drho_c}"
+
+
+def test_v070_canon_c06_c07_c11_continuity():
+    """Canonicalizations c06 (no 2e-5 snap), c07 (no 1e-5 LL floor), and c11 (exact median root 1.0)."""
+    from apsidal import _finemap as F, _spectral as S
+
+    # c06: tiny s in (0, 2e-5) is NOT snapped to 0.0 (v0.6.0 snaps s <= 2e-5 -> 0.0)
+    lam_c6 = np.geomspace(1e-3, 10.0, 60)
+    s_true = 1.0e-5
+    q_c6 = (1.0 - s_true) * lam_c6 + s_true
+    _, s_est_g, _ = F._estimate_noise_params(lam_c6, q_c6, allow_tau=False, robust_sigma=False, use_native=False)
+    assert 0.0 < s_est_g < 2e-5, f"c06 expected continuous tiny s in (0, 2e-5), got {s_est_g}"
+    _, s_est_4, _, _ = F._estimate_noise_4(lam_c6, q_c6, allow_tau=False, use_native=False)
+    assert 0.0 < s_est_4 < 2e-5, f"c06 _estimate_noise_4 expected s in (0, 2e-5), got {s_est_4}"
+
+    # c07: _gauss_mle_ll uses exact s_eff = s (no 1e-5 floor) when null-space energy is tiny
+    lam_c7 = np.array([0.0, 0.0, 0.5, 1.0, 2.0, 4.0], dtype=np.float64)
+    q_c7 = np.array([1e-7, 1e-7, 0.5, 1.0, 2.0, 4.0], dtype=np.float64)
+    ll_7, s2_7, s_7, t2_7 = F._gauss_mle_ll(lam_c7, q_c7, use_native=False)
+    d_exact = S.spectral_variance(lam_c7, s2_7, s_7, t2_7)
+    ll_exact = float(-0.5 * np.sum(np.log(d_exact) + q_c7 / d_exact))
+    assert abs(ll_7 - ll_exact) < 1e-9, f"c07 LL floored at 1e-5: ll={ll_7}, ll_exact={ll_exact}, s={s_7}"
+
+    # c11: _estimate_robust_s_loo solves exact median ratio == 1.0 (not 1.05)
+    p = 80
+    R = _ar1(p, 0.85)
+    spec = S.prepare_spectral_ld(R)
+    d_min = (1.0 - 2e-3) * spec.lam + 2e-3
+    inv_d = 1.0 / d_min
+    p_diag = spec.precision_diag(inv_d, 0.0)
+    # Construct z so exact LOO chi2 ratio at s_min equals 1.03 at every SNP (v0.6.0 returns 2e-3 since 1.03 <= 1.05)
+    R_min = (1.0 - 2e-3) * R + 2e-3 * np.eye(p)
+    signs = np.where(np.arange(p) % 2 == 0, 1.0, -1.0)
+    z_c11 = R_min @ (signs * np.sqrt(1.03 * F._CHI2_1_MEDIAN * p_diag))
+    s_rob = F._estimate_robust_s_loo(spec, spec.U.T @ z_c11, 1.0, z=z_c11)
+    assert s_rob > 2e-3, f"c11 expected s_rob > 2e-3 at exact ratio=1.03, got {s_rob}"
+
+
+def test_v070_annot_em_scale_invariance():
+    """finemap_batch EM stopping is invariant to rescaling annotation columns by 1e3 or 1e5."""
+    R = _ar1(50, 0.7)
+    L = np.linalg.cholesky(R)
+    rng = np.random.default_rng(77)
+    loci_1, loci_3, loci_5 = [], [], []
+    for _ in range(12):
+        A = np.zeros((50, 2), dtype=np.float64)
+        A[:5, 0] = 1.0
+        A[25:30, 1] = 1.0
+        z = L @ rng.standard_normal(50) + 6.5 * R[:, int(rng.integers(0, 5))]
+        loci_1.append({"z": z, "R": R, "annotations": A})
+        loci_3.append({"z": z, "R": R, "annotations": A * 1e3})
+        loci_5.append({"z": z, "R": R, "annotations": A * 1e5})
+    b1 = apsidal.finemap_batch(loci_1, n_threads=1)
+    b3 = apsidal.finemap_batch(loci_3, n_threads=1)
+    b5 = apsidal.finemap_batch(loci_5, n_threads=1)
+    d3 = max(float(np.max(np.abs(r1.pip - r3.pip))) for r1, r3 in zip(b1["results"], b3["results"]))
+    d5 = max(float(np.max(np.abs(r1.pip - r5.pip))) for r1, r5 in zip(b1["results"], b5["results"]))
+    assert d3 < 1e-12 and d5 < 1e-12, f"scale invariance violated: d3={d3}, d5={d5}"
+    assert b1["diagnostics"]["em_iters"] == b3["diagnostics"]["em_iters"] == b5["diagnostics"]["em_iters"]
+
+
+def test_v070_partial_annotations_and_partial_nlist():
+    """Partial annotations warn & fit annotated subset; partial n_list raises ValueError."""
+    R = _ar1(40, 0.7)
+    L = np.linalg.cholesky(R)
+    rng = np.random.default_rng(7022)
+    loci = []
+    for i in range(12):
+        A = np.zeros((40, 1), dtype=np.float64)
+        A[:4, 0] = 1.0
+        z = L @ rng.standard_normal(40) + 6.5 * R[:, int(rng.integers(0, 4))]
+        loc = {"z": z, "R": R}
+        if i < 11:
+            loc["annotations"] = A
+        loci.append(loc)
+    with pytest.warns(UserWarning, match="omit 'annotations'"):
+        out = apsidal.finemap_batch(loci, n_threads=1)
+    assert out["annotation_weights"] is not None and len(out["annotation_weights"]) == 1
+    assert out["diagnostics"]["has_annotations"] is True
+
+    z1 = L @ rng.standard_normal(40) + 6.0 * R[:, 10]
+    z2 = L @ rng.standard_normal(40) + 6.0 * R[:, 10]
+    with pytest.raises(ValueError, match="n_list"):
+        apsidal.finemap_multi_ancestry([z1, z2], [R, R], n_list=[400000.0, None], n_threads=1)
+
+
+def test_v070_multi_masked_nonpsd_continuity():
+    """finemap_multi_ancestry is continuous across masked cross-LD 0.0 -> 1e-8 -> 1e-6 -> 1e-4 on non-PSD LD."""
+    rng = np.random.default_rng(123)
+    p = 40
+    R0 = _ar1(p, 0.8)
+    E = rng.standard_normal((p, p))
+    E = 0.5 * (E + E.T)
+    np.fill_diagonal(E, 0.0)
+    R_nonpsd = np.clip(R0 + 0.12 * E, -0.99, 0.99)
+    np.fill_diagonal(R_nonpsd, 1.0)
+    assert float(np.min(np.linalg.eigvalsh(R_nonpsd))) < -0.1
+    L0 = np.linalg.cholesky(R0)
+    z1 = L0 @ rng.standard_normal(p) + 6.0 * R0[:, 10]
+    z2 = L0 @ rng.standard_normal(p) + 6.0 * R0[:, 10]
+    m1 = np.ones(p, dtype=bool)
+    m1[-1] = False
+    m2 = np.ones(p, dtype=bool)
+
+    pips = []
+    for cld in (0.0, 1e-12, 1e-8, 1e-6, 1e-4):
+        R1_t = R_nonpsd.copy()
+        R1_t[-1, :-1] = cld
+        R1_t[:-1, -1] = cld
+        res = apsidal.finemap_multi_ancestry([z1, z2], [R1_t, R_nonpsd], masks=[m1, m2], n_threads=1)
+        pips.append(res.pip)
+    max_step = max(float(np.max(np.abs(pips[i + 1] - pips[i]))) for i in range(len(pips) - 1))
+    assert max_step < 1e-8, f"non-PSD masked cross-LD cliff: max_step={max_step}"
+
+
+def test_v070_repair_s_loo_p499_p500_continuity():
+    """_estimate_robust_s_loo has zero jump from p=499 to p=500 when adding unlinked variants."""
+    from apsidal import _finemap as F, _spectral as S
+
+    R24_true = _ar1(24, 0.9)
+    rg0 = np.random.default_rng(42)
+    G24 = rg0.standard_normal((40, 24)) @ np.linalg.cholesky(R24_true).T
+    R24_mis = np.corrcoef(G24, rowvar=False)
+    R24_mis = 0.5 * (R24_mis + R24_mis.T)
+    np.fill_diagonal(R24_mis, 1.0)
+    L24_t = np.linalg.cholesky(R24_true)
+
+    for sd in range(4):
+        rg = np.random.default_rng(600 + sd)
+        z24 = L24_t @ rg.standard_normal(24) + 5.0 * R24_true[:, 10]
+        zu = rg.standard_normal(476)
+        sv = []
+        for p_tot in (499, 500):
+            Rb = np.eye(p_tot)
+            Rb[:24, :24] = R24_mis
+            zb = np.concatenate([z24, zu[: p_tot - 24]])
+            sp = S.prepare_spectral_ld(Rb)
+            sv.append(F._estimate_robust_s_loo(sp, sp.U.T @ zb, 1.0, z=zb))
+        assert abs(sv[0] - sv[1]) == 0.0, f"seed={sd} p499->500 jump: {sv[0]} -> {sv[1]}"
+
+    # Breakdown resistance: 2-SNP linked pair with 1-SNP spike still rejected cleanly
+    R2 = np.eye(100)
+    R2[0, 1] = R2[1, 0] = 0.85
+    L2 = np.linalg.cholesky(R2)
+    z_spk = L2 @ np.random.default_rng(1234).standard_normal(100)
+    z_spk[0] += 10.0
+    assert len(apsidal.finemap(z_spk, R2, n_threads=1).credible_sets) == 0
+
+
+def test_v070_coloc_select_best_pair_role_swap():
+    """coloc _select_best_pair uses non-saturating log-odds and averages exact symmetric ties."""
+    p = 60
+    R = np.eye(p)
+    # (1) Asymmetric saturated PP.H4 == 1.0 pair: swapping trait order must leave snp_pp_h4 invariant
+    x = np.zeros(p)
+    y = np.zeros(p)
+    x[:2] = [20.0, 15.0]
+    y[:2] = [13.0, 18.0]
+    for ov in (None, 0.0):
+        c_xy = apsidal.coloc(x, y, R, rho_overlap=ov, n_threads=1)
+        c_yx = apsidal.coloc(y, x, R, rho_overlap=ov, n_threads=1)
+        assert float(np.max(np.abs(c_xy.snp_pp_h4 - c_yx.snp_pp_h4))) < 1e-12
+        assert c_xy.snp_pp_h4[1] > 0.999999
+
+    # (2) Exact symmetric tie: [0.5, 0.5] in both trait orders AND under SNP swap 0 <-> 1
+    xs = np.zeros(p)
+    ys = np.zeros(p)
+    xs[:2] = [20.0, 15.0]
+    ys[:2] = [15.0, 20.0]
+    perm = np.arange(p)
+    perm[0], perm[1] = 1, 0
+    for ov in (None, 0.0):
+        cs_xy = apsidal.coloc(xs, ys, R, rho_overlap=ov, n_threads=1)
+        cs_yx = apsidal.coloc(ys, xs, R, rho_overlap=ov, n_threads=1)
+        cs_pm = apsidal.coloc(xs[perm], ys[perm], R, rho_overlap=ov, n_threads=1)
+        assert abs(cs_xy.snp_pp_h4[0] - 0.5) < 1e-12 and abs(cs_xy.snp_pp_h4[1] - 0.5) < 1e-12
+        assert float(np.max(np.abs(cs_xy.snp_pp_h4 - cs_yx.snp_pp_h4))) < 1e-12
+        assert float(np.max(np.abs(cs_xy.snp_pp_h4 - cs_pm.snp_pp_h4[perm]))) < 1e-12
+

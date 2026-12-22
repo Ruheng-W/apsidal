@@ -56,12 +56,6 @@ def _load_library() -> ctypes.CDLL | None:
             ctypes.c_double, _F64_P, ctypes.c_int32,
         ]
         lib.apsidal_coloc_h3_rows_f64.restype = None
-        lib.apsidal_spectral_grid_f64.argtypes = [
-            _F64_P, _F64_P, ctypes.c_int32,
-            _F64_P, ctypes.c_int32, _F64_P, ctypes.c_int32,
-            _F64_P, _F64_P, ctypes.c_int32,
-        ]
-        lib.apsidal_spectral_grid_f64.restype = None
         lib.apsidal_has_openmp.argtypes = []
         lib.apsidal_has_openmp.restype = ctypes.c_int32
 
@@ -90,6 +84,18 @@ def _load_library() -> ctypes.CDLL | None:
                 _F64_P,
             ]
             lib.apsidal_fit_spectral_is_f64.restype = ctypes.c_int32
+        if hasattr(lib, "apsidal_fit_spectral_is_basis_f64"):
+            lib.apsidal_fit_spectral_is_basis_f64.argtypes = [
+                _F64_P, _F64_P, _F64_P, _F64_P, _F64_P, _F64_P, ctypes.c_int32,
+                ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, _F64_P,
+            ]
+            lib.apsidal_fit_spectral_is_basis_f64.restype = ctypes.c_int32
+        if hasattr(lib, "apsidal_matern32_pool_f64"):
+            lib.apsidal_matern32_pool_f64.argtypes = [
+                _F64_P, _F64_P, ctypes.c_int32, ctypes.c_int32, ctypes.c_double, _F64_P, _F64_P,
+            ]
+            lib.apsidal_matern32_pool_f64.restype = ctypes.c_int32
         if hasattr(lib, "apsidal_validate_dense_ld_f64"):
             lib.apsidal_validate_dense_ld_f64.argtypes = [_F64_P, ctypes.c_int32]
             lib.apsidal_validate_dense_ld_f64.restype = ctypes.c_int32
@@ -207,6 +213,33 @@ def csr_cheb_step(
     return True
 
 
+def matern32_pool(
+    x_sorted: np.ndarray,
+    f_in: np.ndarray,
+    inv_h: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    lib = _load_library()
+    if lib is None or not hasattr(lib, "apsidal_matern32_pool_f64"):
+        return None
+    xc = x_sorted if (x_sorted.dtype == np.float64 and x_sorted.flags.c_contiguous) else _as_f64(x_sorted)
+    fc = f_in if (f_in.dtype == np.float64 and f_in.flags.c_contiguous) else _as_f64(f_in)
+    m, nc = int(fc.shape[0]), int(fc.shape[1])
+    f_out = np.empty_like(fc)
+    nu_out = np.empty(m, dtype=np.float64)
+    rc = int(lib.apsidal_matern32_pool_f64(
+        xc.ctypes.data_as(_F64_P),
+        fc.ctypes.data_as(_F64_P),
+        ctypes.c_int32(m),
+        ctypes.c_int32(nc),
+        ctypes.c_double(inv_h),
+        f_out.ctypes.data_as(_F64_P),
+        nu_out.ctypes.data_as(_F64_P),
+    ))
+    if rc != 0:
+        return None
+    return f_out, nu_out
+
+
 def fit_spectral_is(
     lp: np.ndarray,
     qp: np.ndarray,
@@ -221,6 +254,8 @@ def fit_spectral_is(
     robust: bool,
     allow_res: bool,
     c3_is_vec: bool,
+    lp2: np.ndarray | None = None,
+    res_b: np.ndarray | None = None,
 ) -> np.ndarray | None:
     lib = _load_library()
     if lib is None or not hasattr(lib, "apsidal_fit_spectral_is_f64"):
@@ -230,23 +265,48 @@ def fit_spectral_is(
     wnc = wnp if (wnp.dtype == np.float64 and wnp.flags.c_contiguous) else _as_f64(wnp)
     c3c = c3 if (c3.dtype == np.float64 and c3.flags.c_contiguous) else _as_f64(c3)
     out = np.empty(4 if allow_tau else 3, dtype=np.float64)
-    rc = int(lib.apsidal_fit_spectral_is_f64(
-        lpc.ctypes.data_as(_F64_P),
-        qpc.ctypes.data_as(_F64_P),
-        wnc.ctypes.data_as(_F64_P),
-        c3c.ctypes.data_as(_F64_P),
-        ctypes.c_int32(lpc.shape[0]),
-        ctypes.c_int32(1 if has_null else 0),
-        ctypes.c_double(w0_n),
-        ctypes.c_double(q0_n),
-        ctypes.c_double(w_tot),
-        ctypes.c_double(K),
-        ctypes.c_int32(1 if allow_tau else 0),
-        ctypes.c_int32(1 if robust else 0),
-        ctypes.c_int32(1 if allow_res else 0),
-        ctypes.c_int32(1 if c3_is_vec else 0),
-        out.ctypes.data_as(_F64_P),
-    ))
+    if lp2 is not None and res_b is not None:
+        if not hasattr(lib, "apsidal_fit_spectral_is_basis_f64"):
+            return None
+        l2c = lp2 if (lp2.dtype == np.float64 and lp2.flags.c_contiguous) else _as_f64(lp2)
+        rbc = res_b if (res_b.dtype == np.float64 and res_b.flags.c_contiguous) else _as_f64(res_b)
+        rc = int(lib.apsidal_fit_spectral_is_basis_f64(
+            lpc.ctypes.data_as(_F64_P),
+            qpc.ctypes.data_as(_F64_P),
+            wnc.ctypes.data_as(_F64_P),
+            c3c.ctypes.data_as(_F64_P),
+            l2c.ctypes.data_as(_F64_P),
+            rbc.ctypes.data_as(_F64_P),
+            ctypes.c_int32(lpc.shape[0]),
+            ctypes.c_int32(1 if has_null else 0),
+            ctypes.c_double(w0_n),
+            ctypes.c_double(q0_n),
+            ctypes.c_double(w_tot),
+            ctypes.c_double(K),
+            ctypes.c_int32(1 if allow_tau else 0),
+            ctypes.c_int32(1 if robust else 0),
+            ctypes.c_int32(1 if allow_res else 0),
+            ctypes.c_int32(1 if c3_is_vec else 0),
+            out.ctypes.data_as(_F64_P),
+        ))
+    else:
+        rc = int(lib.apsidal_fit_spectral_is_f64(
+            lpc.ctypes.data_as(_F64_P),
+            qpc.ctypes.data_as(_F64_P),
+            wnc.ctypes.data_as(_F64_P),
+            c3c.ctypes.data_as(_F64_P),
+            ctypes.c_int32(lpc.shape[0]),
+            ctypes.c_int32(1 if has_null else 0),
+            ctypes.c_double(w0_n),
+            ctypes.c_double(q0_n),
+            ctypes.c_double(w_tot),
+            ctypes.c_double(K),
+            ctypes.c_int32(1 if allow_tau else 0),
+            ctypes.c_int32(1 if robust else 0),
+            ctypes.c_int32(1 if allow_res else 0),
+            ctypes.c_int32(1 if c3_is_vec else 0),
+            out.ctypes.data_as(_F64_P),
+        ))
     if rc != 0:
         return None
     return out
@@ -293,26 +353,3 @@ def coloc_h3_rows(
     )
     return out
 
-
-def spectral_grid_gauss(
-    lam: np.ndarray,
-    qa: np.ndarray,
-    s_vals: np.ndarray,
-    g_vals: np.ndarray,
-    n_threads: int = 1,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    lib = _load_library()
-    if lib is None:
-        return None
-    lc, qc, sc, gc = _as_f64(lam), _as_f64(qa), _as_f64(s_vals), _as_f64(g_vals)
-    ns, ng = sc.shape[0], gc.shape[0]
-    out_s2 = np.empty((ns, ng), dtype=np.float64)
-    out_nll = np.empty((ns, ng), dtype=np.float64)
-    lib.apsidal_spectral_grid_f64(
-        lc.ctypes.data_as(_F64_P), qc.ctypes.data_as(_F64_P), ctypes.c_int32(lc.shape[0]),
-        sc.ctypes.data_as(_F64_P), ctypes.c_int32(ns),
-        gc.ctypes.data_as(_F64_P), ctypes.c_int32(ng),
-        out_s2.ctypes.data_as(_F64_P), out_nll.ctypes.data_as(_F64_P),
-        ctypes.c_int32(max(1, int(n_threads))),
-    )
-    return out_s2, out_nll

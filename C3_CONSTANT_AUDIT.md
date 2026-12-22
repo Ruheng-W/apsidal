@@ -1,6 +1,6 @@
-# APSIDAL v0.6.0 — C3 Constant-Cliff Audit (`2,233 -> 2,562` literals; `7` open rows + `3` accepted declared priors)
+# APSIDAL v0.7.0 — C3 Constant-Cliff Audit (`2,562 -> 2,664` literals; `18` open rows + `3` accepted declared priors)
 
-> **Current `v0.5.0` state:** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
+> **Historical `v0.5.0` snapshot (see `v0.7.0` section below for current state):** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
 
 - **Repository / Base SHA:** `openevidence/apsidal` @ `16e3faa` (`v0.2.0`, 9 Python files, 1 C++20 file)
 - **Inventory totals (AST):** 2 Python named constants, 0 C++ named constants, 303 Python inline non-trivial literals (305 Python total), plus 2 distinct non-trivial C++ literals (`1e-12`, `1e-3`) and 12 skipped small-integer/`0.5` algorithmic literals inspected manually.
@@ -177,7 +177,7 @@ All three disjoint 1,073-case 1000 Genomes GRCh38 suites (`dev_odd`, `blind_even
 | `_spectral.py:1315, 1361`, `_finemap.py:229, 367`, `_reference.py:128-132` (was `#9`) | `tol_q = 1e-10 * max(1.0, q_mean)` & `has_null` `1e-5` floor | **CLOSED (`0` non-comment `tol_q` hits and `0` `1e-10` null-energy gates anywhere in `src/apsidal/`):** Ported unconditional `ker(R)` nullspace inclusion into `_estimate_noise_params` (and guarded `s_b <= 2e-5` snap on `q0_val <= 0.0`), removed the `tol_q` active-mode `elbo` mask, and deleted the stale `1e-10` gate in `_reference.py` (restoring rank-deficient `q_null = 0, s = 0.5` twin-reference parity from `0.225` to `2.01e-12`). |
 | `_coloc.py:304` (was `#11`) | `k_top = p if p <= 2048 else min(p, 512)` | **CLOSED (`2048` & `512` truncation removed):** Replaced with one unified addition-only exact tiled `H3` summation with `< 1 ULP` AM-GM upper-bound early stop for all dense, `SpectralLD`, `FactoredLD`, and sparse LD operators (zero log-sum-exp subtraction; `< 1e-12` vs brute force; `p = 2,048 -> 2,049` jump `< 1e-6`). |
 | `_spectral.py:1412` (in `v0.4.1`) | `max(0.6, 1.0 - 0.5 / m)` | **REMOVED:** Redundant `0.6` Newton initial-guess floor removed (`m >= 2` is guaranteed). |
-| Flat-spectrum `1e-8` guard (R1 draft) | `(lp_max - lp_min) <= 1e-8 * max(1, lp_max)` | **REMOVED before release:** Deleted after cold audit showed a benchmark-specific cliff on random symmetric perturbations (`12/12` at `3e-10` vs `0/12` at `1e-9..1e-5`); exact `C2c` remains `12 / 6`, identical to `v0.4.1`. |
+| Flat-spectrum `1e-8` guard (R1 draft) | `(lp_max - lp_min) <= 1e-8 * max(1, lp_max)` | **REMOVED before release:** Deleted after pre-release review showed a benchmark-specific cliff on random symmetric perturbations (`12/12` at `3e-10` vs `0/12` at `1e-9..1e-5`); exact `C2c` remains `12 / 6`, identical to `v0.4.1`. |
 
 ### Exact 9 Remaining Open `CLIFF/HEURISTIC` Rows (`v0.5.0`)
 | # | Location | Symbol / Value | Status / Notes |
@@ -254,8 +254,57 @@ AST scan of `src/apsidal/*.py`: `2,562` numeric literals (`2,233 -> 2,562`, `+32
 | `src/apsidal/_spectral.py:743,943` | `steps = 24` (`_lanczos_bounds`) | `HARMLESS_FLAT` | `0.5x/2x` sweep (`12 / 24 / 48`): `max|dPIP| <= 4e-12`. |
 | `src/apsidal/_spectral.py:946-947,985` | `cheb_log_cap = -0.25*log(eps)`, `deg_cap = 48` | `DERIVED` / `HARMLESS_FLAT` | Float64 conditioning cap (`T_deg <= eps^(-1/4)`); `deg_cap` `24 / 48 / 96` sweep: `max|dPIP| = 0.0`. |
 | `src/apsidal/_spectral.py:944,967-977,982-986` | `0.02`, `1e-3`, `1e-4`, `1e-6`, `0.05`, `1.0001` | `INFRA/TILE` | Chebyshev spectral-interval safety margins & degenerate-plateau Rayleigh edge probe; convergence criterion is exact Ritz residual `res <= tol` (`3.5e-9` at `p = 50,000`). |
-| `src/apsidal/_spectral.py:790-804` | Cholesky-QR guards (`diag > 1e-12`, fallback Gram-`eigh`) | `INFRA/TILE` | Exact orthonormalization fast-path with unconditional Gram-`eigh` fallback (`<= 6e-14` vs dense). |
-| `src/apsidal/_spectral.py:1202` | `6 * (k_cur + 64) >= n_cpl`, `32 * n_cpl^2 <= mem_budget` | `INFRA/TILE` | Sparse-to-dense direct-`eigh` switch when subspace cost exceeds full dense `eigh` within RAM budget (exact `0.0` PIP diff). |
+| `src/apsidal/_spectral.py:790-804` | Cholesky-QR guards (`diag > 1e-14`, `1e-10`, `1e-5`, fallback Gram-`eigh`) | `INFRA/TILE` | Exact orthonormalization fast-path with unconditional Gram-`eigh` fallback (`<= 6e-14` vs dense). |
+| `src/apsidal/_spectral.py:1202` | `6 * (k_cur + 64) >= n_cpl`, `32 * n_cpl^2 <= mem_budget` | `INFRA/TILE` | Pre-existing (since `v0.5.0`) sparse-to-dense direct-`eigh` switch when subspace cost exceeds full dense `eigh` within RAM budget (exact `0.0` PIP diff). |
 | `src/apsidal/_finemap.py:477,489,506` | `s1 > s0*(1+1e-4)`, `ad < 1e-12`, `t >= 30.0` (`_llr_sigma_unif`) | `DERIVED` | Exact analytical flat-SD marginalization via `scipy.special.exp1` with narrow-interval midpoint limit (`<= 7.2e-5`), zero-argument limit, and asymptotic large-`t` expansion (`<= 3.4e-6`; wide `t1 < 30`: `<= 2.6e-11` vs adaptive quadrature). |
 | `src/apsidal/_finemap.py:594-595,606-607` | `pi_f = 0.002`, `pi_o = 0.002`, `max(..., 1e-12)` (`_score_corruption_against`) | `HARMLESS_FLAT (EXEMPT)` | Pre-existing z-score flip/outlier prior floors (`0.002`) retained verbatim from `v0.5.0`; `1e-12` log-domain guard for exact prefilter bound `lp0 - log(2)`. |
 | `src/apsidal/csrc/apsidal_core.cpp:384` | `0.05` | `INFRA/TILE (EXEMPT)` | Pre-existing spectral damping step bound (`0.05`) ported verbatim from `_spectral.py` into fused `apsidal_fit_spectral_is_f64`. |
+
+
+---
+
+## v0.7.0 Update (2026-12-21) — `18` Honest Open Cliffs (`7` Prior + `9` Newly Confirmed by 41-Constant Sweeps + Restored `iso_mask` + `_multi.py` `1e-6`; `+3` Accepted Declared Priors)
+
+AST scan of `src/apsidal/*.py`: `2,664` numeric literals (`2,562 -> 2,664`, `+102` net after `-191` dead lines deleted in cleanup + Matérn-3/2 kernel pooling, 65-node Chebyshev Student-`t_3` scale, ZCA Kent-Tyler bivariate `t_3` overlap, and unit-invariant/continuous fixes). All **41** static audit literals were swept empirically at `0.5x / 2x` across 4 frozen 1000G splits (`dev_odd`, `blind_even`, `blind_v2`, `blind_v3`) plus stress fixtures: `22` verified `HARMLESS_FLAT`/`INFRA/TILE`, `2` `DERIVED`, `7` already tracked/closed in `v0.6.0`, **`9` newly confirmed true `CLIFF/HEURISTIC` rows**, plus restored `iso_mask`/`sum(cpl) >= 4` (Row `#17`, pre-existing in `v0.6.0`) and `_multi.py:66` `1e-6 * a_col_max^2` (Row `#18`), bringing the honest open inventory to **`18`** (+ `3` accepted declared priors on standalone `coloc()`).
+
+### Eliminated or Smoothed in `v0.7.0`
+| Item | File / Symbol | Disposition in `v0.7.0` |
+|---|---|---|
+| `s <= 2e-5` zero-mismatch snap (`#6`) | `_finemap.py`, `_spectral.py` | **ELIMINATED** across all 3 snap sites (`0.00000` diff on 4 splits + nulls; `115/115` pytest). |
+| `_gauss_mle_ll` `1e-5` floor (`#7`) | `_finemap.py` | **ELIMINATED** (`0.00000` on `S1..S3, S6, S7, nulls, poly600, C2c`). |
+| LOO median `1.05` target (`#11`) | `_finemap.py` | **ELIMINATED** — replaced with exact `chi2_1` median root `1.0` (`+0.00139` mean AUPRC on 4 dev splits). |
+| Repair `sum(tagged) < max(5, p // 20)` cliff | `_finemap.py:456-477` | **ELIMINATED** — replaced with continuous tagging weights `w = ex / (1 + ex)` + prior pseudo-mass `w0 = 5.0` at `t^2 = 0` (`p = 499 -> 500` `s_rob` jump `0.473 -> 0.0`, `max_dpip` `2.00e-5 -> 0.0`; `HARMLESS_FLAT` across `w0 in {2.5, 5, 10}`). |
+| Unit-dependent annotation EM stop | `_finemap.py:1943,1952` | **ELIMINATED** — replaced raw `||theta||` with unit-invariant `max|lp - lp_prev| < 1e-4` (`1e5` scale `max|dPIP| = 2.7e-14`). |
+| Masked non-PSD `cross_ld = 0 -> 1e-6` cliff | `_multi.py:66,356` | **SMOOTHED** — uniform `lam_clean` + smooth denominator `ap^2 + 1e-6 * a_col_max^2` (`cross_ld` step `<= 3.8e-10`; extreme `>= 5,000:1` ancestry-ratio trade tracked openly as Row `#18` below). |
+| Saturated `PP.H4 == 1.0` role-swap tie | `_coloc.py:608-625` | **ELIMINATED** — non-saturating log-odds `(lo_h4, lo_nn)` + exact symmetric tie averaging (`repro_role` `1.0 -> 0.0`). |
+
+### Exact 18 Remaining Open `CLIFF/HEURISTIC` Rows (`v0.7.0`, plus `3` Accepted Declared Priors)
+| # | Location | Symbol / Value | Class & Empirical Sensitivity |
+|---|---|---|---|
+| 1 | `_coloc.py:67` | `p1 = clip(p * p1_per_snp, 1e-3, 0.25)` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**). Unclipped `p = 50,000` Wallace odds `q = 5 > 1` breaches pure-null `PP.H3 + PP.H4`. |
+| 2 | `_finemap.py:933`, `_multi.py:168` | `min_purity = 0.5` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**). Standard fine-mapping CS purity threshold (`|r| >= 0.5`). |
+| 3 | `_finemap.py:1459`, `_multi.py:455` | `lbf_enter = 0.5` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**). Exact 1-boundary-df AIC `E[chi2_1 / 2] = 0.5`. |
+| 4 | `_link.py:78,80,238` | `d0 = 10_000.0`, `decay = 0.75` (inner decay + outer `w0` tempering) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**). Coupled & standalone sweeps documented in `v0.6.0` above. |
+| 5 | `_link.py:83-84` | `log_coding = 3.5`, `log_exon = 1.2` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**). Coding / exonic log-odds prior boosts in V2G linking. |
+| 6 | `_spectral.py:1157,1173,1178,1187,1197` | Sparse adaptive `k_init = 64`, `1.05` flat-spectrum ratio | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**). Compute-vs-spectral-resolution budget for large flat/banded sparse LD (`n_cpl > 2,828`). |
+| 7 | `_spectral.py:1540` | `tol_null = max(1e-5 * lam_max, max(0, -lam_min_raw))` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**). Nullspace classification tolerance (`0.5x`: `S1b_k12 -0.0097`; `2x`: `S4 +0.0064`; gates `has_null` on near-identity collinear pairs). |
+| 8 | `_spectral.py:1963,2144,2292` | Student-`t` Phase-1 degrees of freedom `nu = 3` (`4.0 * log1p`) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). `nu=2`: `S1b_k12 -0.0098`; `nu=6`: `S1b_k12 -0.0088`. |
+| 9 | `_finemap.py:483,708,1086,1113` | Repair mismatch floor `s_min = 2e-3` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). `1e-3`: `S4 -0.0076`; `4e-3`: `S2a -0.0044`. |
+| 10 | `_finemap.py:723` | Repair tagging threshold `p_diag * sigma2 > 1.4` (`r^2_loo > 0.286`) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). Flat in `[1.2, 1.8]`; `2x = 2.8` drops `S4 -0.0101` & `lowtag_r055_spike 0 -> 20/20`. |
+| 11 | `_finemap.py:629-630` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). `0.5x`: `S3 -0.0167`, `S4 -0.0109`; `2x`: `S2c +0.0074`, `S2a -0.0060`. |
+| 12 | `_finemap.py:727,1100-1101` | Repair posterior activation threshold `0.5` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). `0.25`: `S2c +0.0221`, `S2b +0.0149`; `0.75`: `S3 -0.0132`, `S2a -0.0092`. |
+| 13 | `_finemap.py:1528` | Drop-and-refit correlation mask thresholds `(0.90, 0.70)` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). `(0.85, 0.60)`: `S1 -0.0092`; `(0.95, 0.80)`: `S4 +0.0104`, `S7d -0.0125`. |
+| 14 | `_finemap.py:1286` | Growth re-sweep schedule `len(alphas) <= 6 or len % 2 == 0` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). Always: `S1b_k12 -0.0093`; `<=3, %4`: `S1b_k12 -0.0151`. |
+| 15 | `_finemap.py:1853` | Annotation EM inner pass schedule `range(2)` / max `4` passes | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). `0.5x`: `S8a -0.0109`; `2x`: `S8a -0.0035`. |
+| 16 | `_link.py:185,203,218-219` | GRN / DE `clip(1.0) + log1p` evidence scaling | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly confirmed). `0.5x/1x/2x`: synthetic `grn_de_post 0.098 / 0.177 / 0.456`. |
+| 17 | `_spectral.py:1097,1346`, `_finemap.py:205` | Isolated-variant partition `iso_mask = off_abs <= 1e-12` & `sum(cpl) >= 4` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, restored pre-existing row). On 40 isolated SNPs + 4-SNP block, LD noise `1e-14 -> 1e-13` moves PIP `0.000 -> 0.9945` and `PP.H4` `0.059 -> 0.930` (same in `v0.6.0`). |
+| 18 | `_multi.py:66` | Smooth `v_mle` denominator `ap * ap + 1e-6 * a_col_max^2` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**, newly identified). Eliminates `cross_ld = 0 -> 1e-6` singularity (`<= 3.8e-10`), unaffected up to `1,000:1` ancestry sample ratio, but when signal sits only in the tiny ancestry reduces causal capture `28/30 -> 20/30` at `5,000:1` and `26/30 -> 6/30` at `10,000:1` (queued for `v0.8.0`). |
+
+### New `v0.7.0` Constants & Numerical Guards (Verified Flat, Derived, or Infra)
+| File / Line | Symbol / Value | Class | Evidence / Role |
+|---|---|---|---|
+| `src/apsidal/_spectral.py:1758`, `apsidal_core.cpp` | Matérn-3/2 bandwidth `h = m^(-3/2)`, 65-node Chebyshev `t_3` table | `DERIVED` / `HARMLESS_FLAT` | Canonical zero-tuning bandwidth (`0.5x/2x` sweep flat across `p = 60, 200, 600`); Chebyshev interpolant error `<= 1.73e-8` (max at `nu = 1.024`, `<= 5.5e-11` for `nu >= 2`, `0.0` at `nu = 1`). |
+| `src/apsidal/_coloc.py:191-230` | ZCA Kent-Tyler bivariate `t_3` scatter (`nu = 3`, max `40` IRWLS iters at `:214`, `1e-13` tol at `:225`) | `DERIVED` / `INFRA/TILE` | Exact `O(m)`-invariant `C^infty` scatter M-estimator (zero bandwidth; replaces per-eigenvector van der Waerden ranks). |
+| `src/apsidal/_coloc.py:616` | `tol_h4 = 1e-12 * max(1, |best_lo_h4|)` | `INFRA/TILE` | Float64 exact-tie pooling tolerance in `_select_best_pair` (resolves symmetric `PP.H4 == 1.0` role-swap ties). |
+| `src/apsidal/_finemap.py:463` | `w0 = 5.0` prior pseudo-mass in continuous weighted median | `HARMLESS_FLAT (EXEMPT)` | Replaces hard `sum(tagged) < max(5, p // 20)` count cliff (`p = 499 -> 500` `s_rob` jump `0.473 -> 0.0`, `max_dpip` `2.00e-5 -> 0.0`); `HARMLESS_FLAT` across `w0 in {2.5, 5.0, 10.0}`. |
+| `src/apsidal/_finemap.py:553-554,651`, `_spectral.py:498,507` | Overflow/underflow & tiling guards (`700.0`, `1e-300`, `32`/`2048` dense-vs-loop switch, `16_000_000`/`64` chunk) | `INFRA/TILE` | Float64 exp guards & compute-path switches (`0.0` numerical diff between branches). |

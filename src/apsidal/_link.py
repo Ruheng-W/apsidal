@@ -7,9 +7,6 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ._spectral import softmax_1d
-
-
 def _strip_gene_version(gid: str) -> str:
     return str(gid).split(".")[0]
 
@@ -223,7 +220,7 @@ def link_genes(
 
     # Combine per-variant gene posterior P(g | variant j is causal)
     # Zero-tuning eQTL colocalization log(1 + odds) = -log(1 - q_eqtl)
-    log_eqtl_var = -np.log1p(-np.clip(eqtl_var_pp, 0.0, 0.999999))  # C3_DERIVED: avoids -log(0) at p=1
+    log_eqtl_var = -np.log1p(-np.clip(eqtl_var_pp, 0.0, 0.999999))  # upper clip avoids -log(0) at p=1
     logits_gj = (
         log_dist
         + log_coding
@@ -236,7 +233,7 @@ def link_genes(
     # Include empirical-Bayes unmapped/non-regulatory background state g = 0
     # with sublinear tempered mean contact weight mean(w**decay) so gene-desert
     # false positives are damped while preserving sum_g P(g | j) < 1 and
-    # cross-element activity scaling with reuses decay = 0.75 (second functional role; swept separately in C3_CONSTANT_AUDIT.md).
+    # cross-element activity scaling (reuses decay = 0.75 as outer tempering exponent).
     if p > 0:
         w0 = np.mean(np.sort(np.exp(decay * log_dist), axis=0), axis=0, keepdims=True)
         log_w0 = np.log(np.maximum(w0, 1e-300))
