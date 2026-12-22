@@ -184,6 +184,7 @@ def _extract_mv_cs(
         if len(idx) == 1:
             min_r = 1.0
             med_r = 1.0
+            purity = 1.0
         else:
             # Pairwise maximum |r| across ancestries where both variants are present
             sub_max = np.zeros((len(idx), len(idx)), dtype=np.float64)
@@ -203,7 +204,10 @@ def _extract_mv_cs(
             min_r = float(np.min(sub_max))
             tri = sub_max[np.triu_indices(len(idx), k=1)]
             med_r = float(np.median(tri))
-        if min_r < min_purity:
+            w = alpha[idx] / max(1e-18, cov_actual)
+            w2 = float(np.dot(w, w))
+            purity = 1.0 if (1.0 - w2) <= 1e-12 else float((w @ sub_max @ w - w2) / (1.0 - w2))
+        if purity < min_purity:
             continue
         iset = set(idx)
         if any(len(iset & prev) >= 0.5 * min(len(iset), len(prev)) for prev in seen_sets):

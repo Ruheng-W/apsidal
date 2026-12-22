@@ -101,7 +101,7 @@ def reference_finemap_fixed_noise(
     lam = np.where((lam_pos > tol_l) | is_iso_mode, lam_pos, 0.0)
     d = np.maximum(
         sigma2 * ((1.0 - s) * lam + s)
-        + (a_res * (lam / (1.0 + lam)) if a_res != 0.0 else 0.0)
+        + (a_res * ((4.0 * lam) / ((1.0 + lam) * (1.0 + lam))) if a_res != 0.0 else 0.0)
         + tau2 * lam * lam,
         1e-12,
     )
@@ -111,14 +111,14 @@ def reference_finemap_fixed_noise(
         uz = vecs.T @ z
         sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)
         if sig_cpl > 0.0:
-            mis_num = sigma2 * s + (a_res * (lam[cpl_pos] / (1.0 + lam[cpl_pos])) if a_res != 0.0 else 0.0)
+            mis_num = sigma2 * s + (a_res * ((4.0 * lam[cpl_pos]) / ((1.0 + lam[cpl_pos]) * (1.0 + lam[cpl_pos]))) if a_res != 0.0 else 0.0)
             w_mis = float(np.mean(np.clip(mis_num / d[cpl_pos], 0.0, 1.0)))
             d[is_iso_mode] = d[is_iso_mode] + w_mis * sig_cpl
     P = (vecs * (1.0 / d)) @ vecs.T
     if s > 0.0 and np.any(lam > 0.0):
         a0_v = sigma2 * s
         a1_v = max(sigma2 * (1.0 - s), 1e-12)
-        mean_g = float(np.mean(lam / (1.0 + lam)))
+        mean_g = float(np.mean((4.0 * lam) / ((1.0 + lam) * (1.0 + lam))))
         mean_l2 = float(np.mean(lam * lam))
         tr_tot = max(a0_v + a1_v + a_res * mean_g + tau2 * mean_l2, 1e-12)
         c0 = a0_v / tr_tot

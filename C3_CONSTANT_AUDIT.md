@@ -1,6 +1,6 @@
-# APSIDAL v0.8.0 — C3 Constant-Cliff Audit (`2,664 -> 2,742` literals; `19` open rows + `3` accepted declared priors)
+# APSIDAL v0.9.0 — C3 Constant-Cliff Audit (`2,742 -> 2,827` literals; `20` open rows + `3` accepted declared priors)
 
-> **Historical `v0.5.0` snapshot (see `v0.8.0` section below for current state):** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
+> **Historical `v0.5.0` snapshot (see `v0.9.0` section below for current state):** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
 
 - **Repository / Base SHA:** `openevidence/apsidal` @ `16e3faa` (`v0.2.0`, 9 Python files, 1 C++20 file)
 - **Inventory totals (AST):** 2 Python named constants, 0 C++ named constants, 303 Python inline non-trivial literals (305 Python total), plus 2 distinct non-trivial C++ literals (`1e-12`, `1e-3`) and 12 skipped small-integer/`0.5` algorithmic literals inspected manually.
@@ -349,3 +349,47 @@ AST scan of `src/apsidal/*.py`: `2,742` numeric literals (`2,664 -> 2,742`, `+78
 | File / Line | Symbol / Value | Class | Evidence / Role |
 |---|---|---|---|
 | `src/apsidal/_finemap.py:1201` | `h_nz = maximum(mu2 - mu^2, 1e-300)` | `INFRA/TILE` | Float64 log-variance underflow guard in exact gated-moment conditional KL. |
+
+
+---
+
+## v0.9.0 Update (2026-12-22) — `20` Open Cliffs (`+1` Opened: Row `#20` Basis Scale Factor `4.0`; `+3` Accepted Declared Priors)
+
+AST scan of `src/apsidal/*.py`: `2,827` numeric literals (`2,742 -> 2,827`, `+68` from Stieltjes-derivative mismatch basis `4*lam/(1+lam)^2`, 1-pass symmetric locked-noise marginalized LD-mismatch SER `post_c0`, posterior-weighted off-diagonal purity `rho_off`, two-pass orthogonal residual `r - U(U^T r)` for low-rank `FactoredLD`, branch-free bilinear `(w_tau, w_res)` blending, and `+17` in `_link.py` from community PR #16). Zero user-facing tuning knobs were introduced. Under capped `u in [0, 1]`, the Stieltjes-derivative basis scale factor `4.0` in `4 * lam / (1 + lam)^2` is sensitive (`0.5x/2x` shifts `S3`/`S2b` power by `3.9-4.9 pp` and `S2b`/`S2c` coverage by `2.6-2.9 pp`) and is opened honestly as **Row `#20`** (`19 -> 20` open cliffs).
+
+### Eliminated / Upgraded in `v0.9.0`
+| Item | File / Symbol | Disposition in `v0.9.0` |
+|---|---|---|
+| Low-rank `FactoredLD` near-span ELBO cancellation | `_spectral.py` (`tail_energy_from_z`), `_finemap.py` (`_compute_expected_spectral_energy_thin`) | **ELIMINATED** (`0` new constants) — two-pass exact orthogonal projection `r - U(U^T r)` removes float64 subtraction cancellation (`0/220` low-rank near-span exceedances `> 1e-6`, `max = 5.36e-8` vs `+0.092..+1.98` nats in `v0.8.0`). |
+| `if t2_f > 0.0` branch step at `tau2 = 0` | `_spectral.py:2415`, `apsidal_core.cpp` | **ELIMINATED** (`0` new constants) — bilinear `(w_tau, w_res)` blend removes the branch discontinuity across smooth `tau2 = 0` crossings (`< 1e-3` smooth Lipschitz slope vs `0.1517` jump on `v0.8.0`, preserving `0.0` scaled-projector cyclic invariance and `cpp == py <= 4.09e-14`). |
+| Row `#2` (`min_purity = 0.5`) worst-tail sensitivity | `_finemap.py:946`, `_multi.py:168` | **UPGRADED (still OPEN)** — replaced worst-pair `min |r|` with permutation/sign-flip-invariant posterior-weighted off-diagonal coherence `rho_off = (w^T |R_CS| w - ||w||^2) / (1 - ||w||^2) >= 0.50` (`0.25/0.50/0.75` sweep on `dev_odd + blind_even` + `CARD9` + nulls: exact flat plateau `0.25..0.50`, `-1.1 pp` `S2b` / `-1.5 pp` `S3` at `0.75`, `0` extra nulls). |
+
+### Exact 20 Open `CLIFF/HEURISTIC` Rows (`v0.9.0` Line Citations; `+3` Accepted Declared Priors)
+| # | Location (`v0.9.0`) | Symbol / Value | Status |
+|---|---|---|---|
+| 1 | `_coloc.py:67` | `p1 = clip(p * p1_per_snp, 1e-3, 0.25)` | OPEN |
+| 2 | `_finemap.py:946`, `_multi.py:168` | `min_purity = 0.5` (`rho_off` posterior-weighted off-diagonal coherence) | OPEN (`0.25/0.50` flat plateau; `0.75` `-1.1 pp` `S2b`) |
+| 3 | `_finemap.py:1509`, `_multi.py:459` | `lbf_enter = 0.5` | OPEN |
+| 4 | `_link.py:286-287,483` | `d0 = 10_000.0`, `decay = 0.75` | OPEN |
+| 5 | `_link.py:291-292` | `log_coding = 3.5`, `log_exon = 1.2` | OPEN |
+| 6 | `_spectral.py:1159,1175,1180,1189` | Sparse adaptive `k_init = 64`, `1.05` flat-spectrum ratio (`n_cpl > 2,828`) | OPEN |
+| 7 | `_spectral.py:1542` | `tol_null = max(1e-5 * lam_max, max(0, -lam_min_raw))` | OPEN |
+| 8 | `_spectral.py:1948,1967,2148` | Student-`t` Phase-1 `nu = 3` (`4.0 * log1p`) | OPEN |
+| 9 | `_finemap.py:483` | Repair mismatch floor `s_min = 2e-3` | OPEN |
+| 10 | `_finemap.py:723` | Repair tagging threshold `p_diag * sigma2 > 1.4` | OPEN |
+| 11 | `_finemap.py:629` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | OPEN |
+| 12 | `_finemap.py:727` | Repair posterior activation threshold `0.5` | OPEN |
+| 13 | `_finemap.py:1579` | Drop-and-refit correlation mask thresholds `(0.90, 0.70)` | OPEN |
+| 14 | `_finemap.py:1341` | Growth re-sweep schedule `len(alphas) <= 6 or len % 2 == 0` | OPEN |
+| 15 | `_finemap.py:1985` | Annotation EM inner pass schedule `range(2)` / max `4` passes | OPEN |
+| 16 | `_link.py:430,448,462` | GRN / DE `clip(1.0) + log1p` evidence scaling | OPEN |
+| 17 | `_spectral.py:1099,1348`, `_finemap.py:205` | Isolated-variant partition `iso_mask = off_abs <= 1e-12` & `sum(cpl) >= 4` | OPEN |
+| 18 | `_multi.py:66` | Smooth `v_mle` denominator `ap * ap + 1e-6 * a_col_max^2` | OPEN |
+| 19 | `_spectral.py:2462-2463`, `apsidal_core.cpp` | Fisher-orthogonal shrink coefficient `0.5` in `-expm1(-0.5 * w_pos * orth)` | OPEN (`0.5x/1x/2x` sweep: `10 / 21 / 56` of `200` recalled) |
+| 20 | `_spectral.py:1435,1450,1486,1885,1892,1896,1928`, `_finemap.py:1285,1623,1690`, `_reference.py:104,114,121`, `apsidal_core.cpp:164` | Stieltjes-derivative basis scale factor `4.0` in `4 * lam / (1 + lam)^2` (`u in [0, 1]` capped) | OPEN (`2.0`: `S3 -4.9 pp / S2b -3.9 pp` power; `8.0`: `S2b/S2c -2.6..-2.9 pp` cov) |
+
+### New `v0.9.0` Numerical Guards & Derived Spectral Constants
+| File / Line | Symbol / Value | Class | Evidence / Role |
+|---|---|---|---|
+| `_finemap.py` (`post_c0`) | `dd / dv <= 1e-12` skip guard | `INFRA/TILE` | Float64 exact zero-variance skip preserving `FactoredLD == dense` to `<= 1e-11`. |
+| `_link.py:16` (PR #16) | `_CHUNK_ROWS = 4096` | `INFRA/TILE` | Chunked matrix/table reduction tile size; outputs are identical across 4,095, 4,096, 4,097, and 8,193 rows. |

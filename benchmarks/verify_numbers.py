@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify structural and numerical integrity of APSIDAL v0.8.0 benchmarks/numbers.json.
+"""Verify structural and numerical integrity of APSIDAL v0.9.0 benchmarks/numbers.json.
 
 This script checks the packaged provenance JSON for non-finite values, schema
 fields, and invariant counts. Re-running the full benchmark suite from scratch
@@ -27,8 +27,8 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.8.0"
-    assert data["base_version"] == "0.7.0"
+    assert data["version"] == "0.9.0"
+    assert data["base_version"] == "0.8.0"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
     for _sk in ("blind_v2", "blind_v3", "blind_v4", "blind_v5", "blind_v6", "blind_v7"):
@@ -36,7 +36,7 @@ def verify_numbers(path: Path) -> None:
     assert data["diagnostics"]["nan_count"] == 0
     assert data["diagnostics"]["inf_count"] == 0
     assert data["verification"]["v040_open_kept_cliffs_count"] == 10
-    assert data["diagnostics"]["version"] == "0.8.0"
+    assert data["diagnostics"]["version"] == "0.9.0"
     assert data["verification"]["v040_twin_reference_with_a_res"]["max_abs_pip_diff"] <= 1e-11
     assert sum(x["fp"] for x in data["verification"]["v040_structureless_gaussian_nulls"].values()) == 0
     assert data["verification"]["v040_synthetic_null_total_8splits_2400"]["v040"] == 21
@@ -48,12 +48,12 @@ def verify_numbers(path: Path) -> None:
     assert data["verification"]["v041_synthetic_null_total_8splits_2400"]["v041"] == 21
     assert data["verification"]["v041_s5c_8splits_400"]["v041_total"] == 0
     assert data["verification"]["v041_both_orders_100"]["fp"] == 0
-    assert data["verification"]["v080_open_kept_cliffs_count"] == 19
-    assert data["verification"]["v080_twin_reference_with_a_res"]["max_abs_pip_diff"] <= 1e-11
-    assert sum(x["fp"] for x in data["verification"]["v080_structureless_gaussian_nulls"].values()) == 0
-    assert data["verification"]["v080_synthetic_null_total_8splits_2400"]["v080"] == 20
-    assert data["verification"]["v080_s5c_8splits_400"]["v080_total"] == 0
-    assert data["verification"]["v080_both_orders_100"]["fp"] == 0
+    assert data["verification"]["v090_open_kept_cliffs_count"] == 20
+    assert data["verification"]["v090_twin_reference_with_a_res"]["max_abs_pip_diff"] <= 1e-11
+    assert sum(x["fp"] for x in data["verification"]["v090_structureless_gaussian_nulls"].values()) == 0
+    assert data["verification"]["v090_synthetic_null_total_8splits_2400"]["v090"] == 20
+    assert data["verification"]["v090_s5c_8splits_400"]["v090_total"] == 0
+    assert data["verification"]["v090_both_orders_100"]["fp"] == 0
     assert data["verification"]["v030_twin_reference_max_abs_pip_diff"] <= 1e-11
     assert data["verification"]["v030_both_orders_coloc_null_100"]["fp"] == 0
     assert data["verification"]["v030_synthetic_null_total_8splits_2400"]["v030"] == 28
@@ -62,7 +62,7 @@ def verify_numbers(path: Path) -> None:
     readme_p = path.resolve().parent.parent / "README.md"
     if readme_p.is_file():
         rd_txt = readme_p.read_text()
-        adj2 = data["verification"]["v080_adj2_spikes_480"]["v080"]
+        adj2 = data["verification"]["v090_adj2_spikes_480"]["v090"]
         m2_tot = int(adj2["matched_same_120"]) + int(adj2["matched_opp_120"])
         oos_same = int(adj2["oos_same_120"])
         assert f"{m2_tot}/240" in rd_txt, f"README missing matched 2-SNP count {m2_tot}/240"

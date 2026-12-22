@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.8.0"
+    assert apsidal.__version__ == "0.9.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -1119,13 +1119,17 @@ def test_v040_dense_precopy_float32_stub():
 
 
 def test_v040_large_p_tiny_s_preserves_ares():
-    """At large p_tot, s <= 2e-5 snap must not discard a fitted resolvent term a_res."""
+    """At large p_tot, tiny s <= 2e-5 must not discard a fitted Stieltjes-derivative term a_res."""
     from apsidal import _finemap
 
-    lam = np.linspace(0.7, 5.0, 1000)
+    lam_pos = np.linspace(0.7, 5.0, 1000)
     a0_t, a1_t = 5e-6, 1.0
-    d_t = a0_t + a1_t * (lam + 0.2 * lam / (1.0 + lam))
-    dt_t = a0_t + a1_t * (0.6 + 0.2 * 0.6 / 1.6)
+    lam = np.concatenate([np.zeros(10), lam_pos])
+    d_t = np.concatenate([
+        np.full(10, a0_t),
+        a0_t + a1_t * (lam_pos + 0.2 * (4.0 * lam_pos) / ((1.0 + lam_pos) ** 2)),
+    ])
+    dt_t = a0_t + a1_t * (0.6 + 0.2 * (4.0 * 0.6) / (1.6 ** 2))
     _, s_hat, _, ar_hat = _finemap._estimate_noise_4(
         lam, d_t, allow_tau=False, robust_sigma=False,
         n_null_implicit=99000, q_null_implicit=dt_t * 99000, lam_tail=0.6,
@@ -2385,7 +2389,7 @@ def test_v080_exact_gated_elbo_identity_and_correlated_lower_bound():
         tol_lam = max(1e-6 * lam_max, max(0.0, -spec.lam_min_raw))
         lc = np.where((lam > tol_lam) | spec.is_isolated, lam, 0.0)
         ml2 = float(np.sum(lc * lc)) / float(p)
-        mg = float(np.sum(lc / (1.0 + lc))) / float(p)
+        mg = float(np.sum((4.0 * lc) / ((1.0 + lc) * (1.0 + lc)))) / float(p)
         s2, sm, t2, ar = f.sigma2, f.s_mismatch, f.tau2_inf, float(f.diagnostics["a_res"])
         dv = _spectral.spectral_variance(lc, s2, sm, t2, a_res=ar)
         uz = U.T @ z
@@ -2515,7 +2519,7 @@ def test_v080_projector_ridge_permutation():
         assert max(s2s) - min(s2s) < 1e-11, f"(q={q},h={h}) s2s={s2s}"
         assert max(elbos) - min(elbos) < 1e-11, f"(q={q},h={h}) elbos={elbos}"
 
-    # Continuity sweep R_eps = R_5 + eps * E across eps in [0, 1e-2]: smooth along canonical perturbation
+    # Continuity sweep R_eps = R_5 + eps * E across eps in [0, 1e-2]: smooth along this direction (8/30 random directions can still jump)
     r5 = np.full((5, 5), -0.25, dtype=np.float64)
     np.fill_diagonal(r5, 1.0)
     E = np.array(
@@ -2562,3 +2566,243 @@ def test_v080_sparse_powerlaw_block_dense_parity():
     r_s = apsidal.finemap(z, R_sp, backend="numpy", n_threads=1)
     assert float(np.max(np.abs(r_d.pip - r_s.pip))) < 1e-4
     assert [cs["indices"] for cs in r_d.credible_sets] == [cs["indices"] for cs in r_s.credible_sets]
+
+
+def test_v090_stieltjes_deriv_and_post_c0_elbo():
+    """v0.9.0 uses 4*lam/(1+lam)^2 basis and recomputes exact variational ELBO after post_c0."""
+    import itertools
+    import math
+    from apsidal import _finemap, _reference, _spectral
+
+    # 1. Stieltjes derivative basis 4*lam/(1+lam)^2 in spectral_variance + dense twin reference
+    lam_v = np.array([0.0, 0.25, 1.0, 4.0], dtype=np.float64)
+    got_d = _spectral.spectral_variance(lam_v, 1.0, 0.0, 0.0, a_res=0.5)
+    exp_d = np.maximum(lam_v + 0.5 * (4.0 * lam_v) / ((1.0 + lam_v) ** 2), 1e-12)
+    assert np.allclose(got_d, exp_d, atol=1e-14, rtol=0.0)
+    assert abs(_spectral.spectral_variance_scalar(2.0, 1.0, 0.0, 0.0, a_res=0.5) - (2.0 + 0.5 * 8.0 / 9.0)) < 1e-14
+    rng = np.random.default_rng(90901)
+    R_tw = 0.6 ** np.abs(np.arange(8)[:, None] - np.arange(8)[None, :])
+    z_tw = rng.standard_normal(8) + 6.0 * R_tw[:, 2]
+    sp_tw = _spectral.prepare_spectral_ld(R_tw, n_threads=1)
+    lp_tw = np.full(8, -math.log(8.0))
+    lpo_tw = math.log(1.0 + sp_tw.m_eff)
+    ref_tw = _reference.reference_finemap_fixed_noise(z_tw, R_tw, sigma2=1.2, s=0.08, tau2=0.05, a_res=0.4)
+    fast_tw = _finemap._run_ibss_fit(
+        sp_tw, sp_tw.U.T @ z_tw, lp_tw, lp_tw, 1.2, 0.08, 0.05, lpo_tw, 0.5, 8,
+        max_phase2=80, lock_noise_phase1=True, lock_noise_phase2=True, a_res_init=0.4,
+    )
+    qa_tw = np.array([_spectral.sigmoid(lm - lpo_tw) for lm in fast_tw["lbfs"]])[:, None]
+    pip_tw = 1.0 - np.prod(1.0 - np.clip(qa_tw * np.stack(fast_tw["alphas"]), 0.0, 1.0), axis=0)
+    assert float(np.max(np.abs(ref_tw["pip"] - pip_tw))) < 1e-11
+
+    # 2. Multi-component mismatched locus (L >= 2, s_mis > 0): post_c0 fires & exact ELBO holds
+    rng2 = np.random.default_rng(9091)
+    checked = 0
+    for _ in range(40):
+        p = 5
+        Xt = rng2.standard_normal((120, p))
+        Xt[:, 1] = 0.85 * Xt[:, 0] + 0.5 * rng2.standard_normal(120)
+        Xt[:, 3] = 0.85 * Xt[:, 2] + 0.5 * rng2.standard_normal(120)
+        Xt -= Xt.mean(0, keepdims=True)
+        Xt /= np.sqrt(np.mean(Xt ** 2, 0, keepdims=True))
+        Rt = (Xt.T @ Xt) / 120.0
+        np.fill_diagonal(Rt, 1.0)
+        Xr = rng2.standard_normal((15, p))
+        Xr[:, 1] = 0.6 * Xr[:, 0] + 0.8 * rng2.standard_normal(15)
+        Xr[:, 3] = 0.6 * Xr[:, 2] + 0.8 * rng2.standard_normal(15)
+        Xr -= Xr.mean(0, keepdims=True)
+        Xr /= np.sqrt(np.mean(Xr ** 2, 0, keepdims=True))
+        Rr = (Xr.T @ Xr) / 15.0
+        np.fill_diagonal(Rr, 1.0)
+        ve, ue = np.linalg.eigh(Rt)
+        Lt = (ue * np.sqrt(np.maximum(ve, 0.0))) @ ue.T
+        z = Lt @ rng2.standard_normal(p) + 7.5 * Rt[:, 0] - 7.0 * Rt[:, 2] + 0.6 * rng2.standard_normal(p)
+        fd = apsidal.finemap(z, Rr, n_threads=1)
+        ff = apsidal.finemap(z, apsidal.FactoredLD(Xr), n_threads=1)
+        if fd.alpha.shape[0] < 2 or fd.s_mismatch <= 0.0 or fd.diagnostics["log_bf_repair"] != 0.0:
+            continue
+        checked += 1
+        assert abs(fd.elbo - ff.elbo) < 1e-10
+        spec = _spectral.prepare_spectral_ld(Rr, n_threads=1)
+        U, lam = spec.U, spec.lam
+        tol = max(1e-6 * max(1e-12, float(np.max(lam))), max(0.0, -spec.lam_min_raw))
+        lc = np.where((lam > tol) | spec.is_isolated, lam, 0.0)
+        ml2 = float(np.sum(lc * lc)) / float(p)
+        mg = float(np.sum((4.0 * lc) / ((1.0 + lc) ** 2))) / float(p)
+        s2, sm, t2, ar = fd.sigma2, fd.s_mismatch, fd.tau2_inf, float(fd.diagnostics["a_res"])
+        dv = _spectral.spectral_variance(lc, s2, sm, t2, a_res=ar)
+        uz = U.T @ z
+        dv = _spectral.apply_isolated_ld_variance(spec, dv, lc, uz, s2, sm, z_vec=z, a_res=ar)
+        lh, _, _ = _finemap._effective_mean_spectrum(spec, lc, s2, sm, t2, ar, ml2, mg)
+        k = fd.alpha.shape[0]
+        pi = 1.0 / (2.0 + float(fd.diagnostics["m_eff"]))
+        lpo = math.log(1.0 + max(1.0, float(fd.diagnostics["m_eff"])))
+        h = fd.mu2 - fd.mu ** 2
+        v = np.array([
+            float(h[l, int(np.argmax(fd.alpha[l]))]) * math.exp(
+                float(fd.mu[l, int(np.argmax(fd.alpha[l]))]) ** 2 / float(h[l, int(np.argmax(fd.alpha[l]))])
+                - 2.0 * float(fd.lbf_variable[l, int(np.argmax(fd.alpha[l]))])
+            )
+            for l in range(k)
+        ])
+        q = np.array([_spectral.sigmoid(float(lm) - lpo) for lm in fd.lbf])
+        prior = np.r_[1.0 - pi, pi * fd.prior_weights]
+        post = np.c_[1.0 - q, q[:, None] * fd.alpha]
+        col_u = U * lh[None, :]
+        inv_d = 1.0 / dv
+        logdet_d = float(np.sum(np.log(dv)))
+        exact_terms, bound_terms = [], []
+        for J in itertools.product(range(p + 1), repeat=k):
+            lpr, w, loss = 0.0, 1.0, 0.0
+            res_u = uz.copy()
+            spread_u = np.zeros(p, dtype=float)
+            Sig = np.diag(dv)
+            for i, j in enumerate(J):
+                lpr += math.log(prior[j])
+                w *= float(post[i, j])
+                if j == 0:
+                    continue
+                a = j - 1
+                cu = col_u[a]
+                Sig += v[i] * np.outer(cu, cu)
+                res_u -= fd.mu[i, a] * cu
+                spread_u += h[i, a] * (cu * cu)
+                loss += 0.5 * (fd.mu2[i, a] / v[i] - 1.0 - math.log(max(h[i, a], 1e-300) / v[i]))
+            Lc = np.linalg.cholesky(Sig)
+            y_sol = np.linalg.solve(Lc, uz)
+            exact_terms.append(lpr - 0.5 * (2.0 * float(np.sum(np.log(np.diag(Lc)))) + float(y_sol @ y_sol)))
+            if w > 0.0:
+                exp_ll = -0.5 * (logdet_d + float(np.sum((res_u * res_u + spread_u) * inv_d)))
+                bound_terms.append(w * (lpr - math.log(w) - loss + exp_ll))
+        marginal = float(np.logaddexp.reduce(exact_terms))
+        bound = math.fsum(bound_terms)
+        assert fd.elbo <= marginal + 1e-10
+        assert abs(fd.elbo - bound) < 1e-10
+    assert checked >= 1
+
+
+def test_v090_posterior_weighted_offdiag_purity():
+    """Posterior-weighted off-diagonal coherence rho_off>=0.50 in both _finemap and _multi."""
+    from apsidal import _finemap, _multi, _spectral
+
+    # 1. CARD9-like set: high-LD core (0,1: r=0.95) + small tail SNP (2: r=0.35), min|r|=0.35 < 0.50
+    R = np.array(
+        [
+            [1.00, 0.95, 0.35, 0.00],
+            [0.95, 1.00, 0.35, 0.00],
+            [0.35, 0.35, 1.00, 0.00],
+            [0.00, 0.00, 0.00, 1.00],
+        ],
+        dtype=np.float64,
+    )
+    alpha = np.array([0.48, 0.45, 0.04, 0.03], dtype=np.float64)
+    css = _finemap._extract_credible_sets(R, [alpha], [15.0], [1.0], [0.999], 0.95, 2.0)
+    assert len(css) == 1 and css[0]["indices"] == [0, 1, 2]
+    assert css[0]["min_abs_corr"] < 0.50
+
+    # Sync check in _multi._extract_mv_cs
+    masks = [np.ones(4, dtype=bool), np.ones(4, dtype=bool)]
+    css_m = _multi._extract_mv_cs([R, R], masks, [alpha], [15.0], [1.0], [0.999], 0.95, 2.0)
+    assert len(css_m) == 1 and css_m[0]["indices"] == [0, 1, 2]
+
+    # 2. Exact permutation and sign-flip invariance
+    perm = np.array([2, 0, 3, 1])
+    sgn = np.array([-1.0, 1.0, -1.0, 1.0])
+    Rp = R[np.ix_(perm, perm)] * np.outer(sgn, sgn)
+    ap_p = alpha[perm]
+    css_p = _finemap._extract_credible_sets(Rp, [ap_p], [15.0], [1.0], [0.999], 0.95, 2.0)
+    assert len(css_p) == 1
+    assert sorted(int(perm[i]) for i in css_p[0]["indices"]) == css[0]["indices"]
+
+    # 3. 1-SNP CS has purity == 1.0 (retained), uncorrelated multi-SNP CS has rho_off == 0.0 (rejected)
+    alpha_1 = np.array([0.99, 0.005, 0.003, 0.002], dtype=np.float64)
+    css_1 = _finemap._extract_credible_sets(np.eye(4), [alpha_1], [15.0], [1.0], [0.999], 0.95, 2.0)
+    assert len(css_1) == 1 and css_1[0]["indices"] == [0]
+    alpha_unc = np.array([0.85, 0.12, 0.02, 0.01], dtype=np.float64)
+    css_unc = _finemap._extract_credible_sets(np.eye(4), [alpha_unc], [15.0], [1.0], [0.999], 0.95, 2.0)
+    assert len(css_unc) == 0
+    css_unc_m = _multi._extract_mv_cs([np.eye(4)], [np.ones(4, dtype=bool)], [alpha_unc], [15.0], [1.0], [0.999], 0.95, 2.0)
+    assert len(css_unc_m) == 0
+
+
+def test_v090_factored_lowrank_elbo_no_cancellation():
+    """Low-rank FactoredLD orthogonal residual avoids float64 cancellation in tail energy & ELBO."""
+    import math
+    from apsidal import _spectral
+
+    rng = np.random.default_rng(90903)
+    p, n_ref = 20, 6
+    X = rng.standard_normal((n_ref, p))
+    X -= X.mean(axis=0, keepdims=True)
+    X /= np.sqrt(np.mean(X * X, axis=0, keepdims=True))
+    fld = apsidal.FactoredLD(X)
+    spec = _spectral.prepare_spectral_ld(fld, n_threads=1)
+    assert spec.is_thin and spec.n_null_implicit > 0
+
+    # Construct near-span z with huge in-span norm (1e3) and tiny orthogonal component (1e-6):
+    # z.z - uz.uz loses all precision (~1e-10 rounding vs 1e-12 true energy), whereas double projection is exact.
+    v_in = spec.U @ (1e3 * rng.standard_normal(spec.U.shape[1]))
+    raw_perp = rng.standard_normal(p)
+    raw_perp -= spec.U @ (spec.U.T @ raw_perp)
+    raw_perp -= spec.U @ (spec.U.T @ raw_perp)
+    raw_perp /= np.linalg.norm(raw_perp)
+    eps = 1e-6
+    z = v_in + eps * raw_perp
+    q_tail = spec.tail_energy_from_z(z, spec.U.T @ z)
+    assert abs(q_tail - eps * eps) <= 1e-4 * (eps * eps), (q_tail, eps * eps)
+
+    # Full finemap ELBO on near-span low-rank FactoredLD must not exceed exact null marginal
+    z2 = spec.U @ (spec.U.T @ ((X.T @ rng.standard_normal(n_ref)) / math.sqrt(n_ref))) + 1e-5 * raw_perp
+    res = apsidal.finemap(z2, fld, n_threads=1)
+    assert np.isfinite(res.elbo)
+    if res.alpha.shape[0] == 0:
+        s2, sm, t2, ar = res.sigma2, res.s_mismatch, res.tau2_inf, float(res.diagnostics["a_res"])
+        lam = spec.lam
+        tol = max(1e-6 * max(1e-12, float(np.max(lam))), max(0.0, -spec.lam_min_raw))
+        lc = np.where((lam > tol) | spec.is_isolated, lam, 0.0)
+        dv = _spectral.spectral_variance(lc, s2, sm, t2, a_res=ar)
+        dt = _spectral.spectral_variance_scalar(spec.lam_tail, s2, sm, t2, a_res=ar)
+        uz = spec.U.T @ z2
+        r2 = z2 - spec.U @ uz
+        r2 = r2 - spec.U @ (spec.U.T @ r2)
+        marg = -0.5 * float(np.sum(np.log(dv) + (uz * uz) / dv)) - 0.5 * (
+            spec.n_null_implicit * math.log(dt) + float(np.dot(r2, r2)) / dt
+        )
+        assert res.elbo <= marg + 1e-10
+
+
+def test_v090_branchfree_tau2_zero_continuity():
+    """Branch-free w_res blend eliminates tau2=0 discontinuity in both C++ and pure-Python."""
+    from apsidal import _spectral
+
+    lam_s = np.array([0.0, 0.0, 0.5, 1.0, 2.5], dtype=np.float64)
+    in_s = lam_s <= 0.0
+    w_s = np.ones_like(lam_s)
+    prev_c = None
+    max_step = 0.0
+    max_cpp_py = 0.0
+    saw_zero_t2 = False
+    saw_pos_t2 = False
+    for s_val in np.linspace(-0.20, 0.55, 1501):
+        q_s = np.where(
+            in_s,
+            0.25,
+            np.maximum(0.25 + 1.0 * lam_s + 0.8 * (4.0 * lam_s / ((1.0 + lam_s) ** 2)) + s_val * (lam_s ** 2), 1e-4),
+        )
+        th_c = _spectral.fit_spectral_basis_is(
+            lam_s, q_s, w_s, allow_tau=True, is_null=in_s, robust=False, allow_res=True, use_native=True,
+        )
+        th_p = _spectral.fit_spectral_basis_is(
+            lam_s, q_s, w_s, allow_tau=True, is_null=in_s, robust=False, allow_res=True, use_native=False,
+        )
+        max_cpp_py = max(max_cpp_py, float(np.max(np.abs(th_c - th_p))))
+        if th_c[3] <= 1e-12:
+            saw_zero_t2 = True
+        if th_c[3] > 1e-3:
+            saw_pos_t2 = True
+        if prev_c is not None:
+            max_step = max(max_step, float(np.max(np.abs(th_c - prev_c))))
+        prev_c = th_c
+    assert saw_zero_t2 and saw_pos_t2
+    assert max_step < 1e-3, f"discontinuity across tau2=0: max_step={max_step}"
+    assert max_cpp_py < 1e-11, f"cpp vs py mismatch: {max_cpp_py}"

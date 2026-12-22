@@ -326,7 +326,9 @@ class SpectralLD:
     def tail_energy_from_z(self, z_vec: np.ndarray, uz: np.ndarray) -> float:
         if not self.is_thin:
             return 0.0
-        return max(0.0, float(np.dot(z_vec, z_vec)) - float(np.dot(uz, uz)))
+        r = z_vec - self.U @ uz
+        r = r - self.U @ (self.U.T @ r)
+        return float(np.dot(r, r))
 
 
 def validate_z_R(z: np.ndarray, R: Any) -> tuple[np.ndarray, Any]:
@@ -1430,7 +1432,7 @@ def spectral_variance(
     d = sigma2 * ((1.0 - s) * lam + s) + tau2 * (lam * lam)
     if a_res != 0.0:
         lp = np.maximum(lam, 0.0)
-        d = d + a_res * (lp / (1.0 + lp))
+        d = d + a_res * ((4.0 * lp) / ((1.0 + lp) * (1.0 + lp)))
     return np.maximum(d, 1e-12)
 
 
@@ -1445,7 +1447,7 @@ def spectral_variance_scalar(
     d = sigma2 * ((1.0 - s) * lam_val + s) + tau2 * (lam_val * lam_val)
     if a_res != 0.0:
         lp = max(0.0, float(lam_val))
-        d = d + a_res * (lp / (1.0 + lp))
+        d = d + a_res * ((4.0 * lp) / ((1.0 + lp) * (1.0 + lp)))
     return max(float(d), 1e-12)
 
 
@@ -1463,7 +1465,7 @@ def apply_isolated_ld_variance(
 
     Weights coupled-block excess signal energy ``sig_cpl = max(0, mean(z_cpl^2) - 1)``
     by the exact coupled-mode mismatch variance fraction
-    ``w_mis = mean(clip((sigma2*s + a_res*lam/(1+lam)) / d_cpl, 0, 1))``,
+    ``w_mis = mean(clip((sigma2*s + a_res*4*lam/(1+lam)^2) / d_cpl, 0, 1))``,
     vanishing identically when ``s == 0`` and ``a_res == 0``.
     """
     iso_m = spec.is_isolated
@@ -1481,7 +1483,7 @@ def apply_isolated_ld_variance(
         sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)
     if sig_cpl <= 0.0:
         return dv
-    mis_num = sigma2 * s + (a_res * (lam_clean[cpl_pos] / (1.0 + lam_clean[cpl_pos])) if a_res != 0.0 else 0.0)
+    mis_num = sigma2 * s + (a_res * ((4.0 * lam_clean[cpl_pos]) / ((1.0 + lam_clean[cpl_pos]) * (1.0 + lam_clean[cpl_pos]))) if a_res != 0.0 else 0.0)
     w_mis = float(np.mean(np.clip(mis_num / dv[cpl_pos], 0.0, 1.0)))
     if w_mis <= 0.0:
         return dv
@@ -1845,7 +1847,7 @@ def fit_spectral_basis_is(
     use_native: bool = True,
 ) -> np.ndarray:
     """Exact Itakura-Saito MLE (or Gaussian-consistent Student-t nu=3 MLE) for:
-        d = a0 + a1 * (lam + u * c(K * a0) * lam / (1 + lam)) + tau2 * lam^2,
+        d = a0 + a1 * (lam + u * c(K * a0) * 4 * lam / (1 + lam)^2) + tau2 * lam^2,
         c(x) = x^2 / (1 + x^2),  K = p_tot,  u in [0, 1],
     with exact physical bounds: a0 >= 0, u in [0, 1], a1 >= 1, tau2 >= 0.
     Vanishes smoothly with zero slope at a0 = 0 (c(0) = c'(0) = 0), eliminating
@@ -1880,18 +1882,18 @@ def fit_spectral_basis_is(
 
     c3_is_vec = False
     lp2_in: np.ndarray | None = None
-    res_in: np.ndarray | None = None
+    res_in: np.ndarray | None = (4.0 * lp) / ((1.0 + lp) * (1.0 + lp))
     if robust and wp_raw.size > 0:
         unit_m = wp_raw <= 1.5
         c3_v = np.full(wp_raw.shape, c3, dtype=np.float64)
         lp_m = lp.astype(np.float64, copy=True)
         qp_m = qp.astype(np.float64, copy=True)
         lp2_m = lp_m * lp_m
-        res_m = lp_m / (1.0 + lp_m)
+        res_m = (4.0 * lp_m) / ((1.0 + lp_m) * (1.0 + lp_m))
         if int(np.sum(unit_m)) >= 2:
             lu = lp[unit_m]
             (qb_u, lb_u, l2b_u, rb_u), nu_u = matern32_pool_log_lam(
-                lu, [qp[unit_m], lu, lu * lu, lu / (1.0 + lu)], use_native=use_native,
+                lu, [qp[unit_m], lu, lu * lu, (4.0 * lu) / ((1.0 + lu) * (1.0 + lu))], use_native=use_native,
             )
             lp_m[unit_m] = lb_u
             qp_m[unit_m] = qb_u
@@ -1909,10 +1911,11 @@ def fit_spectral_basis_is(
 
     if use_native and _native.native_available():
         c3_arr = c3 if c3_is_vec else np.array([float(c3)], dtype=np.float64)
+        lp2_nat = (lp * lp) if lp2_in is None else lp2_in
         th_nat = _native.fit_spectral_is(
             lp, qp, wnp, c3_arr, has_null, w0_n, q0_n, w_tot, K,
             allow_tau, robust, allow_res, c3_is_vec,
-            lp2=lp2_in, res_b=res_in,
+            lp2=lp2_nat, res_b=res_in,
         )
         if th_nat is not None:
             return th_nat
@@ -1922,7 +1925,7 @@ def fit_spectral_basis_is(
     lp2 = lp_sq if lp2_in is None else lp2_in
     lp3 = lp * lp2
     lp4 = lp2 * lp2
-    res_b = (lp / (1.0 + lp)) if res_in is None else res_in
+    res_b = ((4.0 * lp) / ((1.0 + lp) * (1.0 + lp))) if res_in is None else res_in
 
     def _cap(a0: float) -> tuple[float, float]:
         x = K * a0
@@ -2410,16 +2413,16 @@ def fit_spectral_basis_is(
         return t2, f_cur
 
     def _apply_identifiability_shrink(out_v: np.ndarray, f_full: float, use_tau: bool, use_res: bool) -> np.ndarray:
-        # Smooth zero-constant identifiability weighting across collinear spectral ridges:
+        # Smooth canonical-null Fisher-orthogonal identifiability shrinkage across collinear spectral ridges:
         # - When has_null is True (ker(R) identifies a0, but positive eigenvalues may collapse onto
-        #   <= 2 distinct values as on scaled projectors R^2 = c R): weight by the exact Fisher-
-        #   orthogonal effective degrees of freedom at the canonical null d = lam:
+        #   <= 2 distinct values as on scaled projectors R^2 = c R): weight by the Fisher-orthogonal
+        #   effective degrees of freedom evaluated at the canonical null d = lam:
         #     orth_res   = Var_u(res_b / lp) / E_u[(res_b / lp)^2]
         #     orth_tau1  = Var_u(lp2 / lp)   / E_u[(lp2 / lp)^2]
         #     orth_tau1r = Var_u(lp2 / lp | res_b / lp) / E_u[(lp2 / lp)^2]
-        #   with w = -expm1(-0.5 * w_pos * orth). On scaled projectors (orth = 0) this smoothly
-        #   collapses collinear (a_res, tau2) -> 0 with zero cliff; on real multi-eigenvalue LD
-        #   (w_pos * orth >> 1), w -> 1 smoothly preserving full resolvent and polygenic tau2.
+        #   with exponential shrinkage w = -expm1(-0.5 * w_pos * orth). On scaled projectors (orth = 0)
+        #   this smoothly collapses collinear (a_res, tau2) -> 0 without boundary discontinuities; on real
+        #   multi-eigenvalue LD (w_pos * orth >> 1), w -> 1 preserving resolvent and polygenic tau2.
         # - When has_null is False (ker(R) carries no mismatch energy): H0 (a0=0, a1=1, tau2>=0) ->
         #   H1 (a0=0, a1>=1, tau2>=0) -> H2 (full), weighted by -expm1(-0.5 * LR).
         if lp.size == 0:
@@ -2427,8 +2430,6 @@ def fit_spectral_basis_is(
         if has_null:
             a0_f, ar_f, a1_f = float(out_v[0]), float(out_v[1]), float(out_v[2])
             t2_f = float(out_v[3]) if use_tau else 0.0
-            if ar_f <= 0.0 and (not use_tau or t2_f <= 0.0):
-                return out_v
             w_pos_frac = float(np.sum(wnp))
             if w_pos_frac <= 0.0:
                 return out_v
@@ -2460,7 +2461,7 @@ def fit_spectral_basis_is(
                 orth_tau = orth_tau1
             w_res = -math.expm1(-0.5 * w_pos * orth_res) if use_res else 0.0
             w_tau = -math.expm1(-0.5 * w_pos * orth_tau) if use_tau else 0.0
-            if (not use_res or ar_f <= 0.0 or w_res >= 1.0) and (not use_tau or t2_f <= 0.0 or w_tau >= 1.0):
+            if (not use_res or w_res >= 1.0) and (not use_tau or w_tau >= 1.0):
                 return out_v
             x3_0, _ = _solve_3_mode(False)
             a0_0, a1_0 = float(x3_0[0]), float(x3_0[1])
@@ -2480,17 +2481,21 @@ def fit_spectral_basis_is(
                     a0_01, ar_01, a1_01 = a0_0, 0.0, a1_0
             else:
                 a0_01, ar_01, a1_01 = a0_0, 0.0, a1_0
-            res_out = out_v.copy()
-            if t2_f > 0.0:
-                res_out[0] = (1.0 - w_tau) * a0_01 + w_tau * a0_f
-                res_out[1] = (1.0 - w_tau) * ar_01 + w_tau * ar_f
-                res_out[2] = (1.0 - w_tau) * a1_01 + w_tau * a1_f
-                res_out[3] = w_tau * t2_f
+            if use_res:
+                x3_t, _ = _solve_3_mode(True)
+                th_t = np.array([
+                    (1.0 - w_res) * float(x3_t[0]) + w_res * a0_f,
+                    w_res * ar_f,
+                    (1.0 - w_res) * float(x3_t[1]) + w_res * a1_f,
+                    (1.0 - w_res) * float(x3_t[2]) + w_res * t2_f,
+                ], dtype=np.float64)
             else:
-                res_out[0] = a0_01
-                res_out[1] = ar_01
-                res_out[2] = a1_01
-                res_out[3] = 0.0
+                th_t = out_v
+            res_out = out_v.copy()
+            res_out[0] = (1.0 - w_tau) * a0_01 + w_tau * float(th_t[0])
+            res_out[1] = (1.0 - w_tau) * ar_01 + w_tau * float(th_t[1])
+            res_out[2] = (1.0 - w_tau) * a1_01 + w_tau * float(th_t[2])
+            res_out[3] = w_tau * float(th_t[3])
             return res_out
         a0_f, ar_f, a1_f = float(out_v[0]), float(out_v[1]), float(out_v[2])
         t2_f = float(out_v[3]) if use_tau else 0.0

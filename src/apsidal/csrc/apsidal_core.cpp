@@ -161,7 +161,7 @@ struct SpectralISCtx {
         return lp2_p ? lp2_p[k] : (lp[k] * lp[k]);
     }
     inline double res_at(int32_t k) const {
-        return res_p ? res_p[k] : (lp[k] / (1.0 + lp[k]));
+        return res_p ? res_p[k] : ((4.0 * lp[k]) / ((1.0 + lp[k]) * (1.0 + lp[k])));
     }
 
     inline void cap(double a0, double& c_out, double& dc_out) const {
@@ -868,9 +868,6 @@ struct SpectralISCtx {
             const double ar_f = th[1];
             const double a1_f = th[2];
             const double t2_f = use_tau ? th[3] : 0.0;
-            if (ar_f <= 0.0 && (!use_tau || t2_f <= 0.0)) {
-                return true;
-            }
             double w_pos_frac = 0.0;
             for (int32_t k = 0; k < m; ++k) w_pos_frac += wnp[k];
             if (w_pos_frac <= 0.0) {
@@ -914,7 +911,7 @@ struct SpectralISCtx {
             }
             const double w_res = use_res ? (-std::expm1(-0.5 * w_pos * orth_res)) : 0.0;
             const double w_tau = use_tau ? (-std::expm1(-0.5 * w_pos * orth_tau)) : 0.0;
-            if ((!use_res || ar_f <= 0.0 || w_res >= 1.0) && (!use_tau || t2_f <= 0.0 || w_tau >= 1.0)) {
+            if ((!use_res || w_res >= 1.0) && (!use_tau || w_tau >= 1.0)) {
                 return true;
             }
             double dummy_w[3] = {0.0, 0.0, 0.0};
@@ -939,17 +936,19 @@ struct SpectralISCtx {
                     a1_01 = (1.0 - w_res) * a1_0 + w_res * out1[2];
                 }
             }
-            if (t2_f > 0.0) {
-                th[0] = (1.0 - w_tau) * a0_01 + w_tau * a0_f;
-                th[1] = (1.0 - w_tau) * ar_01 + w_tau * ar_f;
-                th[2] = (1.0 - w_tau) * a1_01 + w_tau * a1_f;
-                th[3] = w_tau * t2_f;
-            } else {
-                th[0] = a0_01;
-                th[1] = ar_01;
-                th[2] = a1_01;
-                th[3] = 0.0;
+            double th_t[4] = {a0_f, ar_f, a1_f, t2_f};
+            if (use_res) {
+                double x3_t[3], ft;
+                if (!solve_3_mode(true, false, dummy_w, x3_t, ft)) return false;
+                th_t[0] = (1.0 - w_res) * x3_t[0] + w_res * a0_f;
+                th_t[1] = w_res * ar_f;
+                th_t[2] = (1.0 - w_res) * x3_t[1] + w_res * a1_f;
+                th_t[3] = (1.0 - w_res) * x3_t[2] + w_res * t2_f;
             }
+            th[0] = (1.0 - w_tau) * a0_01 + w_tau * th_t[0];
+            th[1] = (1.0 - w_tau) * ar_01 + w_tau * th_t[1];
+            th[2] = (1.0 - w_tau) * a1_01 + w_tau * th_t[2];
+            th[3] = w_tau * th_t[3];
             return true;
         }
         const double a0_f = th[0];
