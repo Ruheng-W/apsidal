@@ -1,6 +1,6 @@
-# APSIDAL v0.7.0 — C3 Constant-Cliff Audit (`2,562 -> 2,664` literals; `18` open rows + `3` accepted declared priors)
+# APSIDAL v0.8.0 — C3 Constant-Cliff Audit (`2,664 -> 2,742` literals; `19` open rows + `3` accepted declared priors)
 
-> **Historical `v0.5.0` snapshot (see `v0.7.0` section below for current state):** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
+> **Historical `v0.5.0` snapshot (see `v0.8.0` section below for current state):** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
 
 - **Repository / Base SHA:** `openevidence/apsidal` @ `16e3faa` (`v0.2.0`, 9 Python files, 1 C++20 file)
 - **Inventory totals (AST):** 2 Python named constants, 0 C++ named constants, 303 Python inline non-trivial literals (305 Python total), plus 2 distinct non-trivial C++ literals (`1e-12`, `1e-3`) and 12 skipped small-integer/`0.5` algorithmic literals inspected manually.
@@ -308,3 +308,44 @@ AST scan of `src/apsidal/*.py`: `2,664` numeric literals (`2,562 -> 2,664`, `+10
 | `src/apsidal/_coloc.py:616` | `tol_h4 = 1e-12 * max(1, |best_lo_h4|)` | `INFRA/TILE` | Float64 exact-tie pooling tolerance in `_select_best_pair` (resolves symmetric `PP.H4 == 1.0` role-swap ties). |
 | `src/apsidal/_finemap.py:463` | `w0 = 5.0` prior pseudo-mass in continuous weighted median | `HARMLESS_FLAT (EXEMPT)` | Replaces hard `sum(tagged) < max(5, p // 20)` count cliff (`p = 499 -> 500` `s_rob` jump `0.473 -> 0.0`, `max_dpip` `2.00e-5 -> 0.0`); `HARMLESS_FLAT` across `w0 in {2.5, 5.0, 10.0}`. |
 | `src/apsidal/_finemap.py:553-554,651`, `_spectral.py:498,507` | Overflow/underflow & tiling guards (`700.0`, `1e-300`, `32`/`2048` dense-vs-loop switch, `16_000_000`/`64` chunk) | `INFRA/TILE` | Float64 exp guards & compute-path switches (`0.0` numerical diff between branches). |
+
+
+---
+
+## v0.8.0 Update (2026-12-21) — `19` Open Cliffs (`+1` Newly Audited Row `#19`; `+3` Accepted Declared Priors)
+
+AST scan of `src/apsidal/*.py`: `2,742` numeric literals (`2,664 -> 2,742`, `+78` from exact gated-moment ELBO and Fisher-orthogonal identifiability shrinkage). The sparse solver path remains identical to `v0.7.0`, preserving exact dense parity on real 1000G multi-locus LD (`max|dPIP| = 4.70e-8` at `p = 2,200` and `1.07e-7` at `p = 3,300`, `0/10` CS diffs, `48/48` TP).
+
+### Eliminated / Scoped in `v0.8.0`
+| Item | File / Symbol | Disposition in `v0.8.0` |
+|---|---|---|
+| Ungated partial-activation ELBO exceedance (dense & full-rank `FactoredLD`) | `_finemap.py` (`_compute_exact_elbo`) | **ELIMINATED on dense & full-rank `FactoredLD`** (`0` new constants; `0/242` archived dense full-rank & rank-deficient checks, `I_4 z=(7,-7,0,0)` reported `-10.3102 <= -10.0753` exact marginal). Low-rank `FactoredLD` near-span `z` can exceed the exact marginal (through float64 cancellation in `z.z - uz.uz` / `r.r - ur.ur`, by an amount that grows with locus size and can pass 1 nat) and truncated sparse LD with `s > 0` remains an approximation. |
+| Scaled-projector (`R^2 = c R`) cyclic permutation instability | `_spectral.py:2412`, `apsidal_core.cpp` | **ELIMINATED** (`(q=5,h=1)` & `(q=3,h=2)` cyclic `max|dPIP| = 0.0`, 48-config projector perm `<= 2.22e-16` vs `1.0`). Honest tradeoffs: clean-projector recall `271 -> 110/480`, low-rank 12-SNP few-haplotype recall `135 -> 21/200`, `w_res` median `0.50 / 0.76 / 0.89 / 0.98 / 1.00` at `p = 10 / 20 / 50 / 100 / 480` on real 1000G LD, discrete `R + eps*E` jumps `26 -> 8/30` directions, and `if t2_f > 0.0` step on small low-rank windows (usually a small PIP change, though it can change a credible set). The `0.5` factor is recorded honestly as open Row `#19`. |
+
+### Exact 19 Open `CLIFF/HEURISTIC` Rows (`v0.8.0` Line Citations; `+3` Accepted Declared Priors)
+| # | Location (`v0.8.0`) | Symbol / Value | Status |
+|---|---|---|---|
+| 1 | `_coloc.py:67` | `p1 = clip(p * p1_per_snp, 1e-3, 0.25)` | OPEN |
+| 2 | `_finemap.py:944`, `_multi.py:168` | `min_purity = 0.5` | OPEN |
+| 3 | `_finemap.py:1503`, `_multi.py:455` | `lbf_enter = 0.5` | OPEN |
+| 4 | `_link.py:78,80,238` | `d0 = 10_000.0`, `decay = 0.75` | OPEN |
+| 5 | `_link.py:83-84` | `log_coding = 3.5`, `log_exon = 1.2` | OPEN |
+| 6 | `_spectral.py:1157,1173,1178,1187` | Sparse adaptive `k_init = 64`, `1.05` flat-spectrum ratio (`n_cpl > 2,828`) | OPEN |
+| 7 | `_spectral.py:1540` | `tol_null = max(1e-5 * lam_max, max(0, -lam_min_raw))` | OPEN |
+| 8 | `_spectral.py:1945,1964,2145` | Student-`t` Phase-1 `nu = 3` (`4.0 * log1p`) | OPEN |
+| 9 | `_finemap.py:483` | Repair mismatch floor `s_min = 2e-3` | OPEN |
+| 10 | `_finemap.py:723` | Repair tagging threshold `p_diag * sigma2 > 1.4` | OPEN |
+| 11 | `_finemap.py:629` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | OPEN |
+| 12 | `_finemap.py:727` | Repair posterior activation threshold `0.5` | OPEN |
+| 13 | `_finemap.py:1573` | Drop-and-refit correlation mask thresholds `(0.90, 0.70)` | OPEN |
+| 14 | `_finemap.py:1335` | Growth re-sweep schedule `len(alphas) <= 6 or len % 2 == 0` | OPEN |
+| 15 | `_finemap.py:1899` | Annotation EM inner pass schedule `range(2)` / max `4` passes | OPEN |
+| 16 | `_link.py:185,203,218-219` | GRN / DE `clip(1.0) + log1p` evidence scaling | OPEN |
+| 17 | `_spectral.py:1097,1346`, `_finemap.py:205` | Isolated-variant partition `iso_mask = off_abs <= 1e-12` & `sum(cpl) >= 4` | OPEN |
+| 18 | `_multi.py:66` | Smooth `v_mle` denominator `ap * ap + 1e-6 * a_col_max^2` | OPEN |
+| 19 | `_spectral.py:2461-2462`, `apsidal_core.cpp` | Fisher-orthogonal shrink coefficient `0.5` in `-expm1(-0.5 * w_pos * orth)` | OPEN (`0.5x/1x/2x` sweep on 12-SNP rank-5 few-haplotype LD: `10 / 21 / 56` of `200` recalled) |
+
+### New `v0.8.0` Numerical Guards
+| File / Line | Symbol / Value | Class | Evidence / Role |
+|---|---|---|---|
+| `src/apsidal/_finemap.py:1201` | `h_nz = maximum(mu2 - mu^2, 1e-300)` | `INFRA/TILE` | Float64 log-variance underflow guard in exact gated-moment conditional KL. |

@@ -1718,7 +1718,8 @@ def _student_t3_scale_continuous(nu: float) -> float:
     return float(s)
 
 
-# 65-node Chebyshev interpolant of s(nu) on t = 1/nu in [0, 1] (max error < 1e-14).
+# 65-node Chebyshev interpolant of s(nu) on t = 1/nu in [0, 1]
+# (max error <= 1.73e-8 at nu = 1.024, <= 5.5e-11 for nu >= 2, and 0.0 at nu = 1).
 _T3_CHEB_N = 64
 _T3_CHEB_T = 0.5 * (1.0 - np.cos(math.pi * np.arange(_T3_CHEB_N + 1) / _T3_CHEB_N))
 _T3_CHEB_VALS = np.array(
@@ -2408,14 +2409,89 @@ def fit_spectral_basis_is(
                 break
         return t2, f_cur
 
-    def _apply_identifiability_shrink(out_v: np.ndarray, f_full: float, use_tau: bool) -> np.ndarray:
-        # Smooth zero-constant nested likelihood-ratio weighting when ker(R) carries no mismatch energy:
-        # H0 (a0=0, a1=1, tau2>=0) -> H1 (a0=0, a1>=1, tau2>=0) -> H2 (full), weighted by
-        # 1 - L_sub / L_full = -expm1(-0.5 * LR). On flat/near-identity spectra where (a0, a1, tau2)
-        # are collinear, LR -> 0 smoothly routes unidentifiable excess variance into tau2 (s=0, a1=1)
-        # with zero spectral-span cutoffs or boundary cliffs.
-        if has_null or lp.size == 0:
+    def _apply_identifiability_shrink(out_v: np.ndarray, f_full: float, use_tau: bool, use_res: bool) -> np.ndarray:
+        # Smooth zero-constant identifiability weighting across collinear spectral ridges:
+        # - When has_null is True (ker(R) identifies a0, but positive eigenvalues may collapse onto
+        #   <= 2 distinct values as on scaled projectors R^2 = c R): weight by the exact Fisher-
+        #   orthogonal effective degrees of freedom at the canonical null d = lam:
+        #     orth_res   = Var_u(res_b / lp) / E_u[(res_b / lp)^2]
+        #     orth_tau1  = Var_u(lp2 / lp)   / E_u[(lp2 / lp)^2]
+        #     orth_tau1r = Var_u(lp2 / lp | res_b / lp) / E_u[(lp2 / lp)^2]
+        #   with w = -expm1(-0.5 * w_pos * orth). On scaled projectors (orth = 0) this smoothly
+        #   collapses collinear (a_res, tau2) -> 0 with zero cliff; on real multi-eigenvalue LD
+        #   (w_pos * orth >> 1), w -> 1 smoothly preserving full resolvent and polygenic tau2.
+        # - When has_null is False (ker(R) carries no mismatch energy): H0 (a0=0, a1=1, tau2>=0) ->
+        #   H1 (a0=0, a1>=1, tau2>=0) -> H2 (full), weighted by -expm1(-0.5 * LR).
+        if lp.size == 0:
             return out_v
+        if has_null:
+            a0_f, ar_f, a1_f = float(out_v[0]), float(out_v[1]), float(out_v[2])
+            t2_f = float(out_v[3]) if use_tau else 0.0
+            if ar_f <= 0.0 and (not use_tau or t2_f <= 0.0):
+                return out_v
+            w_pos_frac = float(np.sum(wnp))
+            if w_pos_frac <= 0.0:
+                return out_v
+            u = wnp / w_pos_frac
+            w_pos = w_tot * w_pos_frac
+            inv_lp = 1.0 / np.maximum(lp, 1e-30)
+            vr = res_b * inv_lp
+            v2 = lp2 * inv_lp
+            mr = float(np.dot(u, vr))
+            dr = vr - mr
+            vr_var = float(np.dot(u, dr * dr))
+            er2 = float(np.dot(u, vr * vr))
+            orth_res = (vr_var / er2) if er2 > 1e-30 else 0.0
+            m2 = float(np.dot(u, v2))
+            d2 = v2 - m2
+            v2_var = float(np.dot(u, d2 * d2))
+            e22 = float(np.dot(u, v2 * v2))
+            orth_tau1 = (v2_var / e22) if e22 > 1e-30 else 0.0
+            if use_res:
+                c_a0, _ = _cap(a0_f)
+                if vr_var > 1e-30 and e22 > 1e-30:
+                    cov_r2 = float(np.dot(u, dr * d2))
+                    v2_cond = max(0.0, v2_var - (cov_r2 * cov_r2) / vr_var)
+                    orth_tau1r = v2_cond / e22
+                else:
+                    orth_tau1r = 0.0
+                orth_tau = (1.0 - c_a0) * orth_tau1 + c_a0 * orth_tau1r
+            else:
+                orth_tau = orth_tau1
+            w_res = -math.expm1(-0.5 * w_pos * orth_res) if use_res else 0.0
+            w_tau = -math.expm1(-0.5 * w_pos * orth_tau) if use_tau else 0.0
+            if (not use_res or ar_f <= 0.0 or w_res >= 1.0) and (not use_tau or t2_f <= 0.0 or w_tau >= 1.0):
+                return out_v
+            x3_0, _ = _solve_3_mode(False)
+            a0_0, a1_0 = float(x3_0[0]), float(x3_0[1])
+            if not use_tau:
+                res_out = out_v.copy()
+                res_out[0] = (1.0 - w_res) * a0_0 + w_res * a0_f
+                res_out[1] = w_res * ar_f
+                res_out[2] = (1.0 - w_res) * a1_0 + w_res * a1_f
+                return res_out
+            if use_res and w_res > 0.0:
+                out1, _ = _fit_4_mode(False, warm3=x3_0)
+                if float(out1[1]) > 0.0:
+                    a0_01 = (1.0 - w_res) * a0_0 + w_res * float(out1[0])
+                    ar_01 = w_res * float(out1[1])
+                    a1_01 = (1.0 - w_res) * a1_0 + w_res * float(out1[2])
+                else:
+                    a0_01, ar_01, a1_01 = a0_0, 0.0, a1_0
+            else:
+                a0_01, ar_01, a1_01 = a0_0, 0.0, a1_0
+            res_out = out_v.copy()
+            if t2_f > 0.0:
+                res_out[0] = (1.0 - w_tau) * a0_01 + w_tau * a0_f
+                res_out[1] = (1.0 - w_tau) * ar_01 + w_tau * ar_f
+                res_out[2] = (1.0 - w_tau) * a1_01 + w_tau * a1_f
+                res_out[3] = w_tau * t2_f
+            else:
+                res_out[0] = a0_01
+                res_out[1] = ar_01
+                res_out[2] = a1_01
+                res_out[3] = 0.0
+            return res_out
         a0_f, ar_f, a1_f = float(out_v[0]), float(out_v[1]), float(out_v[2])
         t2_f = float(out_v[3]) if use_tau else 0.0
         if a0_f <= 0.0 and (not use_tau or a1_f <= 1.0):
@@ -2455,12 +2531,12 @@ def fit_spectral_basis_is(
         out[2] = x3[1]
         if allow_tau:
             out[3] = x3[2]
-        return _apply_identifiability_shrink(out, f3, allow_tau)
+        return _apply_identifiability_shrink(out, f3, allow_tau, False)
     if not allow_tau:
         out, f_nt = _fit_4_mode(False)
-        return _apply_identifiability_shrink(out, f_nt, False)
+        return _apply_identifiability_shrink(out, f_nt, False, True)
     out_tau, f_tau = _fit_4_mode(True)
-    out_tau = _apply_identifiability_shrink(out_tau, f_tau, True)
+    out_tau = _apply_identifiability_shrink(out_tau, f_tau, True, True)
     if robust or out_tau[3] <= 0.0:
         return out_tau
     # Smooth zero-constant logistic likelihood-ratio weight q_tau = sigmoid(w_tot * (f_notau - f_tau))

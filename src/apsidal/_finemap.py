@@ -784,27 +784,32 @@ def _compute_expected_spectral_energy(
     mus: list[np.ndarray],
     mu2s: list[np.ndarray],
     ubs: list[np.ndarray] | None = None,
+    q_active: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact variational E_q[(U^T (z - R b))_k^2] and spectral residual ur."""
     p = lam.shape[0]
     ub_sum = np.zeros(p, dtype=np.float64)
     var_sum = np.zeros(p, dtype=np.float64)
     for idx_c, (alpha, mu, mu2) in enumerate(zip(alphas, mus, mu2s)):
+        ql = 1.0 if q_active is None else float(q_active[idx_c])
+        if ql <= 0.0:
+            continue
         nz = np.flatnonzero(alpha > 1e-12)
         if nz.size == 0:
             continue
         if nz.size == 1:
             j = int(nz[0])
-            aj = float(alpha[j])
+            aj = ql * float(alpha[j])
             ub_l = ubs[idx_c] if ubs is not None else (U[j] * (aj * float(mu[j])))
             eb2_l = U2[j] * (aj * float(mu2[j]))
         elif nz.size < (p >> 2):
-            an = alpha[nz]
+            an = ql * alpha[nz]
             ub_l = ubs[idx_c] if ubs is not None else ((an * mu[nz]) @ U[nz])
             eb2_l = (an * mu2[nz]) @ U2[nz]
         else:
-            ub_l = ubs[idx_c] if ubs is not None else ((alpha * mu) @ U)
-            eb2_l = (alpha * mu2) @ U2
+            aq = ql * alpha
+            ub_l = ubs[idx_c] if ubs is not None else ((aq * mu) @ U)
+            eb2_l = (aq * mu2) @ U2
         ub_sum += ub_l
         var_sum += np.maximum(0.0, eb2_l - ub_l * ub_l)
     ur = uz - lam * ub_sum
@@ -879,9 +884,12 @@ def _compute_expected_spectral_energy_thin(
     lam_hat_tail: float | None = None,
     c0: float = 0.0,
     ubs: list[np.ndarray] | None = None,
+    q_active: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray | None]:
     """Compute expected spectral energy on explicit modes plus exact implicit tail energy."""
-    q, ur = _compute_expected_spectral_energy(spec.U, spec.U2, lam, uz, alphas, mus, mu2s, ubs=ubs)
+    q, ur = _compute_expected_spectral_energy(
+        spec.U, spec.U2, lam, uz, alphas, mus, mu2s, ubs=ubs, q_active=q_active
+    )
     if not spec.is_thin:
         return q, ur, 0.0, None
     lt_eff = spec.lam_tail if lam_hat_tail is None else float(lam_hat_tail)
@@ -893,15 +901,18 @@ def _compute_expected_spectral_energy_thin(
     dl2_t = lt_eff * lt_eff - spec.lam_tail * spec.lam_tail
     r2_tail = np.maximum(0.0, r2_base + dl2_t * (1.0 - spec.u2_row_sum)) if dl2_t != 0.0 else r2_base
     var_tail = 0.0
-    for alpha, mu, mu2 in zip(alphas, mus, mu2s):
+    for idx_c, (alpha, mu, mu2) in enumerate(zip(alphas, mus, mu2s)):
+        ql = 1.0 if q_active is None else float(q_active[idx_c])
+        if ql <= 0.0:
+            continue
         nz = np.flatnonzero(alpha > 1e-12)
         if nz.size == 0:
             continue
-        am = alpha[nz] * mu[nz]
-        b_sum[nz] += am
-        eb2_t = float(np.dot(alpha[nz] * mu2[nz], r2_tail[nz]))
-        rb_l = _sparse_reff_matvec(spec, alpha, mu, lc, lam, lt_eff, c0)
-        ub_l = lam * _sparse_ut_matvec(spec.U, alpha, mu)
+        aq_nz = ql * alpha[nz]
+        b_sum[nz] += aq_nz * mu[nz]
+        eb2_t = float(np.dot(aq_nz * mu2[nz], r2_tail[nz]))
+        rb_l = ql * _sparse_reff_matvec(spec, alpha, mu, lc, lam, lt_eff, c0)
+        ub_l = lam * (ubs[idx_c] if ubs is not None else (ql * _sparse_ut_matvec(spec.U, alpha, mu)))
         mean2_t = max(0.0, float(np.dot(rb_l, rb_l)) - float(np.dot(ub_l, ub_l)))
         var_tail += max(0.0, eb2_t - mean2_t)
     if c0 == 0.0:
@@ -1144,11 +1155,53 @@ def _clean_z_bayesian(
 
 
 def _softplus_scalar(x: float) -> float:
-    if x > 30.0:
+    if x > 40.0:
         return x
-    if x < -30.0:
+    if x < -40.0:
         return math.exp(x)
     return math.log1p(math.exp(x))
+
+
+def _neg_kl_bern_from_logit(lbf: float, log_prior_odds: float) -> tuple[float, float]:
+    """Return (q_l, -KL(Bern(q_l) || Bern(pi_0))) for q_l = sigmoid(lbf - log_prior_odds)."""
+    x = lbf - log_prior_odds
+    if x >= 0.0:
+        ex = math.exp(-x) if x < 700.0 else 0.0
+        q = 1.0 / (1.0 + ex)
+        one_m_q = ex * q
+        neg_kl = one_m_q * lbf + math.log1p(ex) - _softplus_scalar(log_prior_odds)
+    else:
+        ex = math.exp(x) if x > -700.0 else 0.0
+        q = ex / (1.0 + ex)
+        neg_kl = math.log1p(ex) - _softplus_scalar(-log_prior_odds) - q * lbf
+    return q, neg_kl
+
+
+def _ser_neg_kl_exact(
+    al: np.ndarray,
+    mu: np.ndarray,
+    mu2: np.ndarray,
+    vl: float,
+    lp_full: np.ndarray,
+    a_used: np.ndarray | None = None,
+) -> float:
+    """Exact -KL(q_l^cond || p_l^cond) directly from variational parameters (never stale)."""
+    if vl <= 0.0:
+        return 0.0
+    nz = np.flatnonzero(al > 0.0)
+    if nz.size == 0:
+        return 0.0
+    a_nz = al[nz]
+    mu_nz = mu[nz]
+    lp_nz = lp_full[nz]
+    if a_used is not None:
+        av = np.maximum(a_used[nz], 0.0) * vl
+        gauss_kl = 0.5 * ((mu_nz * mu_nz) / vl - av / (1.0 + av) + np.log1p(av))
+    else:
+        h_nz = np.maximum(mu2[nz] - mu_nz * mu_nz, 1e-300)
+        gauss_kl = 0.5 * (mu2[nz] / vl - 1.0 - np.log(h_nz / vl))
+    cat_kl = np.log(a_nz) - lp_nz
+    return -float(np.sum(a_nz * (cat_kl + gauss_kl)))
 
 
 def _compute_exact_elbo(
@@ -1163,7 +1216,12 @@ def _compute_exact_elbo(
     d_tail: float = 1.0,
     lbfs: list[float] | tuple[float, ...] = (),
 ) -> float:
-    """Exact SuSiE-inf variational ELBO plus per-component sparsity prior."""
+    """Exact Bernoulli-gated SuSiE-inf variational ELBO under factorized spike-and-slab posterior.
+
+    q_spec and q_null_implicit must be exact gated expected residual energies
+    E_q[(U^T(z - R_eff b))^2] under q(z_l, b_l) = (1 - q_l) delta_0 + q_l q_l^cond,
+    and neg_kls[l] = -KL(q_l^cond || p_l^cond).
+    """
     if lam.size == 0 and n_null_implicit <= 0:
         return 0.0
     ell = 0.0
@@ -1174,18 +1232,15 @@ def _compute_exact_elbo(
         dt = max(float(d_tail), 1e-12)
         qt_bar = max(0.0, float(q_null_implicit)) / float(n_null_implicit)
         ell += -0.5 * float(n_null_implicit) * (math.log(dt) + qt_bar / dt)
-    # Exact smooth posterior-active spike-and-slab variational ELBO adjustment:
-    # With prior pi_act = sigmoid(-log_prior_odds) and posterior q_l = sigmoid(lbf_l - log_prior_odds),
-    # the exact component ELBO is q_l * lbf_l - KL(Bern(q_l) || Bern(pi_act))
-    # = softplus(lbf_l - log_prior_odds) - softplus(-log_prior_odds).
-    # Subtracting the already-included active lbf_l yields a smooth C-infinity penalty:
-    # 0 at lbf_l -> 0 (dead components) and log(pi_act) ~ -log_prior_odds for lbf_l >> log_prior_odds.
-    sp_neg = _softplus_scalar(-log_prior_odds)
-    slab_adj = 0.0
-    for vl, lm in zip(vs, lbfs):
-        if vl > 0.0 and lm > 0.0:
-            slab_adj += _softplus_scalar(lm - log_prior_odds) - sp_neg - lm
-    return ell + float(sum(neg_kls)) + slab_adj
+    comp_kl = 0.0
+    if lbfs:
+        for nkl, vl, lm in zip(neg_kls, vs, lbfs):
+            if vl > 0.0:
+                ql, neg_kl_bern = _neg_kl_bern_from_logit(float(lm), log_prior_odds)
+                comp_kl += ql * float(nkl) + neg_kl_bern
+    else:
+        comp_kl = float(sum(neg_kls))
+    return ell + comp_kl
 
 
 def _run_ibss_fit(
@@ -1257,12 +1312,6 @@ def _run_ibss_fit(
             return U @ (w_vec * ur_cur)
         return spec.c_matvec(r_cur, ur_cur, lam_hat, 1.0 / d_vec, inv_d_tail, lam_tail_eff=lam_hat_tail if is_mod != 0.0 else None)
 
-    def ser_neg_kl(al: np.ndarray, mu: np.ndarray, mu2: np.ndarray, c_v: np.ndarray, lm: float, vl: float) -> float:
-        if vl <= 0.0:
-            return 0.0
-        ell_diff = float(np.sum(al * (c_v * mu - 0.5 * a_vec * mu2)))
-        return float(lm - ell_diff)
-
     p1_cap = max_components if max_phase1 is None else min(max_components, max_phase1)
     for _ in range(p1_cap):
         c_new = compute_c(r_vec, ur)
@@ -1277,7 +1326,7 @@ def _run_ibss_fit(
         lbf_vars.append(lv)
         lbfs.append(lm)
         vs.append(vl)
-        neg_kls.append(ser_neg_kl(al, mu, mu2, c_new, lm, vl))
+        neg_kls.append(_ser_neg_kl_exact(al, mu, mu2, vl, lp_full, a_used=a_vec))
         ur = ur - lam_hat * ub_new
         if use_r_vec and r_vec is not None:
             r_vec = r_vec - _sparse_reff_matvec(spec, al, mu, lam_clean, lam_hat, lam_hat_tail, is_mod)
@@ -1292,7 +1341,7 @@ def _run_ibss_fit(
                 ub_n = _sparse_ut_matvec(U, al_n, mu_n)
                 alphas[l_idx], mus[l_idx], mu2s[l_idx], ubs[l_idx] = al_n, mu_n, mu2_n, ub_n
                 lbf_vars[l_idx], lbfs[l_idx], vs[l_idx] = lv_n, lm_n, vl_n
-                neg_kls[l_idx] = ser_neg_kl(al_n, mu_n, mu2_n, c_l, lm_n, vl_n)
+                neg_kls[l_idx] = _ser_neg_kl_exact(al_n, mu_n, mu2_n, vl_n, lp_full, a_used=a_vec)
                 ur = ur_l - lam_hat * ub_n
                 if use_r_vec and r_l is not None:
                     r_vec = r_l - _sparse_reff_matvec(spec, al_n, mu_n, lam_clean, lam_hat, lam_hat_tail, is_mod)
@@ -1327,7 +1376,7 @@ def _run_ibss_fit(
             ub_n = _sparse_ut_matvec(U, al_n, mu_n)
             alphas[l_idx], mus[l_idx], mu2s[l_idx], ubs[l_idx] = al_n, mu_n, mu2_n, ub_n
             lbf_vars[l_idx], lbfs[l_idx], vs[l_idx] = lv_n, lm_n, vl_n
-            neg_kls[l_idx] = ser_neg_kl(al_n, mu_n, mu2_n, c_l, lm_n, vl_n)
+            neg_kls[l_idx] = _ser_neg_kl_exact(al_n, mu_n, mu2_n, vl_n, lp_full, a_used=a_vec)
             ur = ur_l - lam_hat * ub_n
             if use_r_vec and r_l is not None:
                 r_vec = r_l - _sparse_reff_matvec(spec, al_n, mu_n, lam_clean, lam_hat, lam_hat_tail, is_mod)
@@ -1382,7 +1431,7 @@ def _run_ibss_fit(
                     lbf_vars.append(lv)
                     lbfs.append(lm)
                     vs.append(vl)
-                    neg_kls.append(ser_neg_kl(al, mu, mu2, c_new, lm, vl))
+                    neg_kls.append(_ser_neg_kl_exact(al, mu, mu2, vl, lp_full, a_used=a_vec))
                     ur = ur - lam_hat * ub_new
                     if use_r_vec and r_vec is not None:
                         r_vec = r_vec - _sparse_reff_matvec(spec, al, mu, lam_clean, lam_hat, lam_hat_tail, is_mod)
@@ -1390,20 +1439,15 @@ def _run_ibss_fit(
             converged = True
             break
 
-    q_final, ur_final, q_tail_final, r_final = _compute_expected_spectral_energy_thin(spec, lam_hat, uz, z_vec, alphas, mus, mu2s, lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod, ubs=ubs)
-    # Recompute exact neg_kls at converged (a_vec, ur_final) for strict ELBO comparability
-    exact_nkls: list[float] = []
-    for l_idx in range(len(alphas)):
-        if vs[l_idx] <= 0.0:
-            exact_nkls.append(0.0)
-            continue
-        ur_l = ur_final + lam_hat * ubs[l_idx]
-        r_l = (r_final + _sparse_reff_matvec(spec, alphas[l_idx], mus[l_idx], lam_clean, lam_hat, lam_hat_tail, is_mod)) if (use_r_vec and r_final is not None) else None
-        c_l = compute_c(r_l, ur_l)
-        exact_nkls.append(ser_neg_kl(alphas[l_idx], mus[l_idx], mu2s[l_idx], c_l, lbfs[l_idx], vs[l_idx]))
-
+    q_act_final = [sigmoid(lm - log_prior_odds) if vl > 0.0 else 0.0 for vl, lm in zip(vs, lbfs)]
+    ubs_gated = [ql * ub for ql, ub in zip(q_act_final, ubs)]
+    q_final, _, q_tail_final, _ = _compute_expected_spectral_energy_thin(
+        spec, lam_hat, uz, z_vec, alphas, mus, mu2s,
+        lam_clean=lam_clean, lam_hat_tail=lam_hat_tail, c0=is_mod,
+        ubs=ubs_gated, q_active=q_act_final,
+    )
     elbo = _compute_exact_elbo(
-        lam, q_final, d_vec, exact_nkls, vs, log_prior_odds,
+        lam, q_final, d_vec, neg_kls, vs, log_prior_odds,
         n_null_implicit=spec.n_null_implicit, q_null_implicit=q_tail_final,
         d_tail=d_tail, lbfs=lbfs,
     )
@@ -1471,7 +1515,8 @@ def _solve_single_locus(
                     prior_weights=prior_weights, beta_mean=al * mu * qa,
                     sigma2=1.0, s_mismatch=0.0, tau2_inf=0.0,
                     outlier_prob=np.zeros(1), flip_prob=np.zeros(1),
-                    elbo=float(lbf_m), converged=True, n_iter=1,
+                    elbo=float(-0.5 * float(z[0] * z[0]) + _softplus_scalar(lbf_m - log_prior_odds) - _softplus_scalar(-log_prior_odds)),
+                    converged=True, n_iter=1,
                     diagnostics={"m_eff": 1.0, "n_active": 1, "lam_min_raw": spec.lam_min_raw},
                 )
                 return (res_1, None) if _return_clean_init else res_1
@@ -1483,7 +1528,7 @@ def _solve_single_locus(
             prior_weights=prior_weights, beta_mean=np.zeros(p, dtype=np.float64),
             sigma2=1.0, s_mismatch=0.0, tau2_inf=0.0,
             outlier_prob=np.zeros(p, dtype=np.float64), flip_prob=np.zeros(p, dtype=np.float64),
-            elbo=0.0, converged=True, n_iter=1,
+            elbo=float(-0.5 * float(np.dot(z, z))), converged=True, n_iter=1,
             diagnostics={"m_eff": spec.m_eff, "n_active": 0, "lam_min_raw": spec.lam_min_raw},
         )
         return (res_0, None) if _return_clean_init else res_0
@@ -1602,14 +1647,15 @@ def _solve_single_locus(
                 md_p = max(md_p, float(np.max(np.abs(al_n - best["alphas"][li]))))
                 best["alphas"][li], best["mus"][li], best["mu2s"][li] = al_n, mu_n, mu2_n
                 best["lbf_vars"][li], best["lbfs"][li], best["vs"][li] = lv_n, lm_n, vl_n
-                nk_p[li] = float(lm_n - np.sum(al_n * (c_l * mu_n - 0.5 * av_p * mu2_n))) if vl_n > 0.0 else 0.0
+                nk_p[li] = _ser_neg_kl_exact(al_n, mu_n, mu2_n, vl_n, lp, a_used=av_p)
                 ur_p = ur_l - lh_p * (_sparse_ut_matvec(U, al_n, mu_n))
                 if use_r_p and r_l is not None:
                     r_p = r_l - _sparse_reff_matvec(spec, al_n, mu_n, lc_p, lh_p, lht_p, mod_p)
             total_iter += 1
             if md_p < 1e-4:
                 break
-        qp_f, _, qt_f, _ = _compute_expected_spectral_energy_thin(spec, lh_p, uz, z_eff, best["alphas"], best["mus"], best["mu2s"], lam_clean=lc_p, lam_hat_tail=lht_p, c0=mod_p)
+        qa_p = [sigmoid(lm - log_prior_odds) if vl > 0.0 else 0.0 for vl, lm in zip(best["vs"], best["lbfs"])]
+        qp_f, _, qt_f, _ = _compute_expected_spectral_energy_thin(spec, lh_p, uz, z_eff, best["alphas"], best["mus"], best["mu2s"], lam_clean=lc_p, lam_hat_tail=lht_p, c0=mod_p, q_active=qa_p)
         best["elbo"] = _compute_exact_elbo(
             lam, qp_f, dv_p, nk_p, best["vs"], log_prior_odds,
             n_null_implicit=spec.n_null_implicit, q_null_implicit=qt_f,

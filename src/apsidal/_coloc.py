@@ -661,8 +661,8 @@ def coloc(
     Parameters
     ----------
     n1, n2 : float | None, optional
-        Optional GWAS sample sizes, validated and recorded in ``diagnostics`` for provenance
-        (colocalization operates directly on standardized z-scores).
+        Optional GWAS sample sizes, validated and ignored (not echoed in ``diagnostics``;
+        colocalization operates directly on standardized z-scores).
     p1_per_snp : float, default 1e-4
         Declared single-locus per-SNP prior rate for a trait having an active signal
         (locus prior ``p1 = p2 = clip(p * p1_per_snp, 1e-3, 0.25)``). Non-identifiable

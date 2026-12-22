@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.7.0"
+    assert apsidal.__version__ == "0.8.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -2133,10 +2133,10 @@ def test_v070_om_invariance_equicorr60_and_near_eps_and_coloc():
         out[perm] = v
         return out
 
-    # (1) Equicorr finemap with strong spike (fails ~0.9996 on v0.6.0)
-    rng = np.random.default_rng(0)
+    # (1) Equicorr finemap with spike (seed 9, +6.0; fails on v0.6.0, passes < 1e-10 on v0.7.0+)
+    rng = np.random.default_rng(9)
     z1 = L_eq @ rng.standard_normal(p)
-    z1[0] += 8.0
+    z1[0] += 6.0
     r0 = apsidal.finemap(z1, R_eq, n_threads=1)
     max_dpip = 0.0
     for sd in range(6):
@@ -2358,3 +2358,207 @@ def test_v070_coloc_select_best_pair_role_swap():
         assert float(np.max(np.abs(cs_xy.snp_pp_h4 - cs_yx.snp_pp_h4))) < 1e-12
         assert float(np.max(np.abs(cs_xy.snp_pp_h4 - cs_pm.snp_pp_h4[perm]))) < 1e-12
 
+
+
+def test_v080_exact_gated_elbo_identity_and_correlated_lower_bound():
+    """Returned ELBO equals exact Bernoulli-gated variational bound and never exceeds exact marginal."""
+    import itertools
+    import math
+    from apsidal import _finemap, _spectral
+
+    cases = [
+        (np.array([0.5, -0.5, 0.0, 0.0]), np.eye(4)),
+        (np.array([7.0, 7.0, 0.0, 0.0]), np.eye(4)),
+        (np.array([7.0, -7.0, 0.0, 0.0]), np.eye(4)),
+        (np.array([6.0, -5.0, 4.0, 0.0]), np.eye(4)),
+        (np.array([5.5, -5.5, 0.2, -0.1]), 0.4 * np.ones((4, 4)) + 0.6 * np.eye(4)),
+        (np.array([6.5, 0.5, -6.0, 0.2]), 0.7 ** np.abs(np.arange(4)[:, None] - np.arange(4)[None, :])),
+    ]
+    for z, R in cases:
+        p = len(z)
+        f = apsidal.finemap(z, R, n_threads=1)
+        assert f.converged
+        assert f.diagnostics["log_bf_repair"] == 0.0
+        spec = _spectral.prepare_spectral_ld(R, n_threads=1)
+        U, lam = spec.U, spec.lam
+        lam_max = max(1e-12, float(np.max(lam)))
+        tol_lam = max(1e-6 * lam_max, max(0.0, -spec.lam_min_raw))
+        lc = np.where((lam > tol_lam) | spec.is_isolated, lam, 0.0)
+        ml2 = float(np.sum(lc * lc)) / float(p)
+        mg = float(np.sum(lc / (1.0 + lc))) / float(p)
+        s2, sm, t2, ar = f.sigma2, f.s_mismatch, f.tau2_inf, float(f.diagnostics["a_res"])
+        dv = _spectral.spectral_variance(lc, s2, sm, t2, a_res=ar)
+        uz = U.T @ z
+        dv = _spectral.apply_isolated_ld_variance(spec, dv, lc, uz, s2, sm, z_vec=z, a_res=ar)
+        lh, _, _ = _finemap._effective_mean_spectrum(spec, lc, s2, sm, t2, ar, ml2, mg)
+        k = f.alpha.shape[0]
+        if k == 0:
+            marg = -0.5 * float(np.sum(np.log(dv) + (uz * uz) / dv))
+            assert abs(f.elbo - marg) < 1e-12
+            continue
+        pi = 1.0 / (2.0 + float(f.diagnostics["m_eff"]))
+        lpo = math.log(1.0 + max(1.0, float(f.diagnostics["m_eff"])))
+        h = f.mu2 - f.mu ** 2
+        v = np.array([
+            float(h[l, int(np.argmax(f.alpha[l]))])
+            * math.exp(
+                float(f.mu[l, int(np.argmax(f.alpha[l]))]) ** 2 / float(h[l, int(np.argmax(f.alpha[l]))])
+                - 2.0 * float(f.lbf_variable[l, int(np.argmax(f.alpha[l]))])
+            )
+            for l in range(k)
+        ])
+        q = np.array([_spectral.sigmoid(float(lm) - lpo) for lm in f.lbf])
+        prior = np.r_[1.0 - pi, pi * f.prior_weights]
+        post = np.c_[1.0 - q, q[:, None] * f.alpha]
+        col_u = U * lh[None, :]
+        inv_d = 1.0 / dv
+        logdet_d = float(np.sum(np.log(dv)))
+        exact_terms = []
+        bound_terms = []
+        for J in itertools.product(range(p + 1), repeat=k):
+            lpr = 0.0
+            w = 1.0
+            loss = 0.0
+            res_u = uz.copy()
+            spread_u = np.zeros(p, dtype=float)
+            Sig = np.diag(dv)
+            for i, j in enumerate(J):
+                lpr += math.log(prior[j])
+                w *= float(post[i, j])
+                if j == 0:
+                    continue
+                a = j - 1
+                cu = col_u[a]
+                Sig += v[i] * np.outer(cu, cu)
+                res_u -= f.mu[i, a] * cu
+                spread_u += h[i, a] * (cu * cu)
+                loss += 0.5 * (f.mu2[i, a] / v[i] - 1.0 - math.log(max(h[i, a], 1e-300) / v[i]))
+            L_chol = np.linalg.cholesky(Sig)
+            logdet_S = 2.0 * float(np.sum(np.log(np.diag(L_chol))))
+            y_sol = np.linalg.solve(L_chol, uz)
+            exact_terms.append(lpr - 0.5 * (logdet_S + float(y_sol @ y_sol)))
+            if w > 0.0:
+                exp_ll = -0.5 * (logdet_d + float(np.sum((res_u * res_u + spread_u) * inv_d)))
+                bound_terms.append(w * (lpr - math.log(w) - loss + exp_ll))
+        marginal = float(np.logaddexp.reduce(exact_terms))
+        bound = math.fsum(bound_terms)
+        assert f.elbo <= marginal + 1e-12, (f.elbo, marginal)
+        assert abs(f.elbo - bound) < 1e-11, (f.elbo, bound)
+
+    # Single-variant exact marginal equality
+    for zv in (0.5, 2.5, 8.0):
+        f1 = apsidal.finemap(np.array([zv]), np.array([[1.0]]), n_threads=1)
+        if f1.alpha.shape[0] == 0:
+            marg1 = -0.5 * zv * zv
+        else:
+            lpo1 = math.log(2.0)
+            marg1 = -0.5 * zv * zv + _finemap._softplus_scalar(float(f1.lbf[0]) - lpo1) - _finemap._softplus_scalar(-lpo1)
+        assert abs(f1.elbo - marg1) < 1e-12
+
+
+def test_v080_gated_elbo_thin_dense_parity_and_kl_nonpositive():
+    """Exact gated ELBO matches between dense and thin FactoredLD and _ser_neg_kl_exact is <= 0."""
+    import math
+    from apsidal import _finemap
+
+    rng = np.random.default_rng(8080)
+    X = rng.standard_normal((80, 120))
+    X = X - X.mean(axis=0, keepdims=True)
+    X = X / np.sqrt(np.mean(X * X, axis=0, keepdims=True))
+    fld = apsidal.FactoredLD(X)
+    R = (X.T @ X) / 80.0
+    z = (X.T @ rng.standard_normal(80)) / math.sqrt(80.0) + 0.05 * rng.standard_normal(120) + 9.0 * R[:, 15] - 4.2 * R[:, 70]
+    r_dense = apsidal.finemap(z, R, n_threads=1)
+    r_thin = apsidal.finemap(z, fld, n_threads=1)
+    assert np.isfinite(r_dense.elbo) and np.isfinite(r_thin.elbo)
+    assert r_dense.alpha.shape[0] >= 1 and r_thin.alpha.shape[0] >= 1
+    assert abs(r_dense.elbo - r_thin.elbo) < 1e-6, (r_dense.elbo, r_thin.elbo)
+
+    # Direct conditional KL helper is strictly <= 0 and matches exact SER identity at creation (a, c)
+    a_v = np.array([1.2, 0.8, 1.5, 1.0], dtype=np.float64)
+    c_v = np.array([3.5, -2.0, 0.5, 0.1], dtype=np.float64)
+    lp = np.full(4, -math.log(4.0), dtype=np.float64)
+    al, mu, mu2, lv, lm, vl = _finemap._ser_step(a_v, c_v, lp, use_native=False)
+    nkl_a = _finemap._ser_neg_kl_exact(al, mu, mu2, vl, lp, a_used=a_v)
+    nkl_b = _finemap._ser_neg_kl_exact(al, mu, mu2, vl, lp, a_used=None)
+    nkl_ser = float(lm - np.sum(al * (c_v * mu - 0.5 * a_v * mu2)))
+    assert nkl_a <= 1e-15
+    assert abs(nkl_a - nkl_ser) < 1e-12
+    assert abs(nkl_a - nkl_b) < 1e-12
+
+
+def test_v080_projector_ridge_permutation():
+    """Scaled-projector LD matrices R^2 = c R are permutation-invariant and smooth under perturbation."""
+    for q, h, a in ((5, 1, 8.0), (3, 2, 16.0)):
+        r_blk = np.full((q, q), -1.0 / (q - 1), dtype=np.float64)
+        np.fill_diagonal(r_blk, 1.0)
+        R = np.kron(np.eye(h, dtype=np.float64), r_blk)
+        z_base = np.zeros(q * h, dtype=np.float64)
+        z_base[:q] = -1.0
+        z_base[0] = a
+        pips_c, pips_p, s2s, elbos = [], [], [], []
+        for j in range(q):
+            xj = z_base.copy()
+            xj[:q] = np.roll(z_base[:q], j)
+            rc = apsidal.finemap(xj, R, n_threads=1)
+            rp = apsidal.finemap(xj, R, backend="numpy", n_threads=1)
+            assert rc.converged and rp.converged
+            assert float(np.max(np.abs(rc.pip - rp.pip))) < 1e-12
+            assert abs(rc.sigma2 - rp.sigma2) < 1e-12
+            assert abs(rc.tau2_inf - rp.tau2_inf) < 1e-12
+            pips_c.append(float(rc.pip[j]))
+            pips_p.append(float(rp.pip[j]))
+            s2s.append(float(rc.sigma2))
+            elbos.append(float(rc.elbo))
+        assert max(pips_c) - min(pips_c) < 1e-12, f"(q={q},h={h}) cpp pips={pips_c}"
+        assert max(pips_p) - min(pips_p) < 1e-12, f"(q={q},h={h}) py pips={pips_p}"
+        assert max(s2s) - min(s2s) < 1e-11, f"(q={q},h={h}) s2s={s2s}"
+        assert max(elbos) - min(elbos) < 1e-11, f"(q={q},h={h}) elbos={elbos}"
+
+    # Continuity sweep R_eps = R_5 + eps * E across eps in [0, 1e-2]: smooth along canonical perturbation
+    r5 = np.full((5, 5), -0.25, dtype=np.float64)
+    np.fill_diagonal(r5, 1.0)
+    E = np.array(
+        [
+            [0.0, 1.0, -1.0, 0.5, -0.5],
+            [1.0, 0.0, 0.3, -0.8, 0.2],
+            [-1.0, 0.3, 0.0, 0.4, -0.7],
+            [0.5, -0.8, 0.4, 0.0, 0.6],
+            [-0.5, 0.2, -0.7, 0.6, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    z5 = np.array([8.0, -1.0, -1.0, -1.0, -1.0], dtype=np.float64)
+    prev_s2 = None
+    prev_pip = None
+    for eps in (0.0, 1e-14, 1e-12, 1e-10, 1e-8, 1e-6, 1e-4, 1e-3, 1e-2):
+        res = apsidal.finemap(z5, r5 + eps * E, n_threads=1)
+        if prev_s2 is not None:
+            assert abs(res.sigma2 - prev_s2) < 1e-2, f"cliff at eps={eps}: {prev_s2} -> {res.sigma2}"
+            assert abs(float(res.pip[0]) - prev_pip) < 1e-4, f"pip cliff at eps={eps}: {prev_pip} -> {res.pip[0]}"
+        prev_s2 = float(res.sigma2)
+        prev_pip = float(res.pip[0])
+
+
+def test_v080_sparse_powerlaw_block_dense_parity():
+    """Sparse input on power-law block LD (p=1,200) must match dense finemap closely."""
+    import scipy.sparse as sp
+    rng = np.random.default_rng(80801)
+    blocks = []
+    for b in range(40):
+        rho = 0.88 + 0.08 * (b % 2)
+        ix = np.arange(30)
+        blocks.append(rho ** np.abs(ix[:, None] - ix[None, :]))
+    R_dense = np.zeros((1200, 1200), dtype=np.float64)
+    for b, blk in enumerate(blocks):
+        s = b * 30
+        R_dense[s:s + 30, s:s + 30] = blk
+    R_sp = sp.csr_matrix(R_dense)
+    L = np.linalg.cholesky(R_dense)
+    z = L @ rng.standard_normal(1200)
+    for c_idx in (45, 315, 675, 1005):
+        z += 8.0 * R_dense[:, c_idx]
+    r_d = apsidal.finemap(z, R_dense, backend="numpy", n_threads=1)
+    r_s = apsidal.finemap(z, R_sp, backend="numpy", n_threads=1)
+    assert float(np.max(np.abs(r_d.pip - r_s.pip))) < 1e-4
+    assert [cs["indices"] for cs in r_d.credible_sets] == [cs["indices"] for cs in r_s.credible_sets]

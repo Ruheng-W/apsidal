@@ -859,8 +859,97 @@ struct SpectralISCtx {
         f_out = f_cur;
     }
 
-    bool apply_identifiability_shrink(double th[4], double f_full, double w_tot, bool use_tau) const {
-        if ((has_null) || m == 0) {
+    bool apply_identifiability_shrink(double th[4], double f_full, double w_tot, bool use_tau, bool use_res) const {
+        if (m == 0) {
+            return true;
+        }
+        if (has_null) {
+            const double a0_f = th[0];
+            const double ar_f = th[1];
+            const double a1_f = th[2];
+            const double t2_f = use_tau ? th[3] : 0.0;
+            if (ar_f <= 0.0 && (!use_tau || t2_f <= 0.0)) {
+                return true;
+            }
+            double w_pos_frac = 0.0;
+            for (int32_t k = 0; k < m; ++k) w_pos_frac += wnp[k];
+            if (w_pos_frac <= 0.0) {
+                return true;
+            }
+            const double inv_wpf = 1.0 / w_pos_frac;
+            const double w_pos = w_tot * w_pos_frac;
+            double mr = 0.0, er2 = 0.0, m2 = 0.0, e22 = 0.0;
+            for (int32_t k = 0; k < m; ++k) {
+                const double uk = wnp[k] * inv_wpf;
+                const double inv_lk = 1.0 / std::max(lp[k], 1e-30);
+                const double vr = res_at(k) * inv_lk;
+                const double v2 = lk2_at(k) * inv_lk;
+                mr += uk * vr;
+                er2 += uk * vr * vr;
+                m2 += uk * v2;
+                e22 += uk * v2 * v2;
+            }
+            double vr_var = 0.0, v2_var = 0.0, cov_r2 = 0.0;
+            for (int32_t k = 0; k < m; ++k) {
+                const double uk = wnp[k] * inv_wpf;
+                const double inv_lk = 1.0 / std::max(lp[k], 1e-30);
+                const double dr = res_at(k) * inv_lk - mr;
+                const double d2 = lk2_at(k) * inv_lk - m2;
+                vr_var += uk * dr * dr;
+                v2_var += uk * d2 * d2;
+                cov_r2 += uk * dr * d2;
+            }
+            const double orth_res = (er2 > 1e-30) ? (vr_var / er2) : 0.0;
+            const double orth_tau1 = (e22 > 1e-30) ? (v2_var / e22) : 0.0;
+            double orth_tau = orth_tau1;
+            if (use_res) {
+                double c_a0, dc_unused;
+                cap(a0_f, c_a0, dc_unused);
+                double orth_tau1r = 0.0;
+                if (vr_var > 1e-30 && e22 > 1e-30) {
+                    const double v2_cond = std::max(0.0, v2_var - (cov_r2 * cov_r2) / vr_var);
+                    orth_tau1r = v2_cond / e22;
+                }
+                orth_tau = (1.0 - c_a0) * orth_tau1 + c_a0 * orth_tau1r;
+            }
+            const double w_res = use_res ? (-std::expm1(-0.5 * w_pos * orth_res)) : 0.0;
+            const double w_tau = use_tau ? (-std::expm1(-0.5 * w_pos * orth_tau)) : 0.0;
+            if ((!use_res || ar_f <= 0.0 || w_res >= 1.0) && (!use_tau || t2_f <= 0.0 || w_tau >= 1.0)) {
+                return true;
+            }
+            double dummy_w[3] = {0.0, 0.0, 0.0};
+            double x3_0[3], f0;
+            if (!solve_3_mode(false, false, dummy_w, x3_0, f0)) return false;
+            const double a0_0 = x3_0[0];
+            const double a1_0 = x3_0[1];
+            if (!use_tau) {
+                th[0] = (1.0 - w_res) * a0_0 + w_res * a0_f;
+                th[1] = w_res * ar_f;
+                th[2] = (1.0 - w_res) * a1_0 + w_res * a1_f;
+                return true;
+            }
+            double a0_01 = a0_0, ar_01 = 0.0, a1_01 = a1_0;
+            if (use_res && w_res > 0.0) {
+                double out1[4], f1_tmp;
+                double w3[3] = {a0_0, a1_0, 0.0};
+                if (!fit_4_mode(false, true, w3, out1, f1_tmp)) return false;
+                if (out1[1] > 0.0) {
+                    a0_01 = (1.0 - w_res) * a0_0 + w_res * out1[0];
+                    ar_01 = w_res * out1[1];
+                    a1_01 = (1.0 - w_res) * a1_0 + w_res * out1[2];
+                }
+            }
+            if (t2_f > 0.0) {
+                th[0] = (1.0 - w_tau) * a0_01 + w_tau * a0_f;
+                th[1] = (1.0 - w_tau) * ar_01 + w_tau * ar_f;
+                th[2] = (1.0 - w_tau) * a1_01 + w_tau * a1_f;
+                th[3] = w_tau * t2_f;
+            } else {
+                th[0] = a0_01;
+                th[1] = ar_01;
+                th[2] = a1_01;
+                th[3] = 0.0;
+            }
             return true;
         }
         const double a0_f = th[0];
@@ -1316,7 +1405,7 @@ static int32_t fit_spectral_is_impl(
         double x3[3], f3;
         if (!ctx.solve_3_mode(allow_tau, false, dummy_w, x3, f3)) return 1;
         double th[4] = {x3[0], 0.0, x3[1], allow_tau ? x3[2] : 0.0};
-        if (!ctx.apply_identifiability_shrink(th, f3, w_tot, allow_tau)) return 1;
+        if (!ctx.apply_identifiability_shrink(th, f3, w_tot, allow_tau, false)) return 1;
         out_th[0] = th[0];
         out_th[1] = th[1];
         out_th[2] = th[2];
@@ -1326,13 +1415,13 @@ static int32_t fit_spectral_is_impl(
     if (!allow_tau) {
         double th[4], f0;
         if (!ctx.fit_4_mode(false, false, dummy_w, th, f0)) return 1;
-        if (!ctx.apply_identifiability_shrink(th, f0, w_tot, false)) return 1;
+        if (!ctx.apply_identifiability_shrink(th, f0, w_tot, false, true)) return 1;
         out_th[0] = th[0]; out_th[1] = th[1]; out_th[2] = th[2];
         return 0;
     }
     double th_tau[4], f_tau;
     if (!ctx.fit_4_mode(true, false, dummy_w, th_tau, f_tau)) return 1;
-    if (!ctx.apply_identifiability_shrink(th_tau, f_tau, w_tot, true)) return 1;
+    if (!ctx.apply_identifiability_shrink(th_tau, f_tau, w_tot, true, true)) return 1;
     if (robust || th_tau[3] <= 0.0) {
         out_th[0] = th_tau[0]; out_th[1] = th_tau[1]; out_th[2] = th_tau[2]; out_th[3] = th_tau[3];
         return 0;
