@@ -180,11 +180,12 @@ def _extract_mv_cs(
             while k < p and (thresh - alpha[order[k]]) <= 1e-8:
                 k += 1
         idx = sorted(int(i) for i in order[:k])
-        cov_actual = float(np.sum(alpha[idx]))
+        cov_actual = math.fsum(alpha[idx].tolist())
         if len(idx) == 1:
             min_r = 1.0
             med_r = 1.0
             purity = 1.0
+            passes_purity = True
         else:
             # Pairwise maximum |r| across ancestries where both variants are present
             sub_max = np.zeros((len(idx), len(idx)), dtype=np.float64)
@@ -202,12 +203,20 @@ def _extract_mv_cs(
                 sub_max = np.where(both, np.maximum(sub_max, sub_m), sub_max)
             np.fill_diagonal(sub_max, 1.0)
             min_r = float(np.min(sub_max))
-            tri = sub_max[np.triu_indices(len(idx), k=1)]
+            iu, ju = np.triu_indices(len(idx), k=1)
+            tri = 0.5 * (sub_max[iu, ju] + sub_max[ju, iu])
             med_r = float(np.median(tri))
             w = alpha[idx] / max(1e-18, cov_actual)
-            w2 = float(np.dot(w, w))
-            purity = 1.0 if (1.0 - w2) <= 1e-12 else float((w @ sub_max @ w - w2) / (1.0 - w2))
-        if purity < min_purity:
+            ww = w[iu] * w[ju]
+            denom = math.fsum(ww.tolist())
+            if 2.0 * denom <= 1e-12:
+                purity = 1.0
+                passes_purity = True
+            else:
+                centered = math.fsum((ww * (tri - min_purity)).tolist())
+                passes_purity = centered >= 0.0
+                purity = math.fsum((ww * tri).tolist()) / denom
+        if not passes_purity:
             continue
         iset = set(idx)
         if any(len(iset & prev) >= 0.5 * min(len(iset), len(prev)) for prev in seen_sets):
@@ -566,7 +575,7 @@ def _solve_multi_core(
         vs = [vs[i] for i in comp_ord]
         rhos = [rhos[i] for i in comp_ord]
 
-    q_active = [sigmoid(lm - log_prior_odds) for lm in lbfs]
+    q_active = [sigmoid(lm - log_prior_odds) if vl > 0.0 else 0.0 for vl, lm in zip(vs, lbfs)]
     if alphas:
         alpha_arr = np.stack(alphas, axis=0)
         # Report inverse-scale-averaged (reference ancestry 0 scale) mu & mu2

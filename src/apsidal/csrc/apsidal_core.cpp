@@ -992,6 +992,91 @@ struct SpectralISCtx {
     }
 };
 
+
+// Implicit QL tridiagonal eigensolver tracking ONLY the first row z[0..m-1] of eigenvectors
+// (exact Golub-Welsch Gauss quadrature nodes d[0..m-1] and weights z[r]^2, O(m^2) flops).
+static void tql_first_row(int32_t m, double* d, double* e, double* z) {
+    if (m <= 0) return;
+    for (int32_t i = 0; i < m; ++i) {
+        z[i] = (i == 0) ? 1.0 : 0.0;
+    }
+    if (m == 1) return;
+    e[m - 1] = 0.0;
+    const double eps = std::numeric_limits<double>::epsilon();
+    for (int32_t l = 0; l < m; ++l) {
+        int32_t iter = 0;
+        while (true) {
+            int32_t m_idx = l;
+            for (; m_idx < m - 1; ++m_idx) {
+                const double dd = std::abs(d[m_idx]) + std::abs(d[m_idx + 1]);
+                if (std::abs(e[m_idx]) <= eps * dd || std::abs(e[m_idx]) <= 1e-300) {
+                    break;
+                }
+            }
+            if (m_idx == l) break;
+            if (++iter > 40) break;
+            double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
+            double r = std::hypot(g, 1.0);
+            g = d[m_idx] - d[l] + e[l] / (g + std::copysign(r, g));
+            double s = 1.0, c = 1.0, p = 0.0;
+            bool broke_early = false;
+            for (int32_t i = m_idx - 1; i >= l; --i) {
+                const double f = s * e[i];
+                const double b = c * e[i];
+                r = std::hypot(f, g);
+                e[i + 1] = r;
+                if (r == 0.0) {
+                    d[i + 1] -= p;
+                    e[m_idx] = 0.0;
+                    broke_early = true;
+                    break;
+                }
+                s = f / r;
+                c = g / r;
+                g = d[i + 1] - p;
+                r = (d[i] - g) * s + 2.0 * c * b;
+                p = s * r;
+                d[i + 1] = g + p;
+                g = c * r - b;
+                const double zi1 = z[i + 1];
+                const double zi = z[i];
+                z[i + 1] = s * zi + c * zi1;
+                z[i] = c * zi - s * zi1;
+            }
+            if (broke_early) continue;
+            d[l] -= p;
+            e[l] = g;
+            e[m_idx] = 0.0;
+        }
+    }
+    // Convert to non-negative normalized weights and sort ascending by d
+    double wsum = 0.0;
+    for (int32_t i = 0; i < m; ++i) {
+        z[i] = z[i] * z[i];
+        wsum += z[i];
+    }
+    if (wsum > 0.0) {
+        const double inv_w = 1.0 / wsum;
+        for (int32_t i = 0; i < m; ++i) {
+            z[i] *= inv_w;
+        }
+    }
+    for (int32_t i = 1; i < m; ++i) {
+        const double dk = d[i];
+        const double wk = z[i];
+        int32_t j = i - 1;
+        while (j >= 0 && d[j] > dk) {
+            d[j + 1] = d[j];
+            z[j + 1] = z[j];
+            --j;
+        }
+        d[j + 1] = dk;
+        z[j + 1] = wk;
+    }
+}
+
+
+
 }  // namespace
 
 extern "C" {
@@ -1593,6 +1678,348 @@ void apsidal_coloc_h3_rows_f64(
             out_row_lse[i] = mx + std::log(acc);
         }
     }
+}
+
+
+static void csr_local_lanczos_impl(
+    const double* data,
+    const int32_t* indices,
+    const int32_t* indptr,
+    int32_t n,
+    const int32_t* subset_idx,
+    int32_t k_sub,
+    int32_t max_m,
+    double s_probe,
+    double tol_res,
+    double* out_th,
+    double* out_w,
+    int32_t* out_k,
+    int32_t n_threads
+) {
+    if (n <= 0 || k_sub <= 0 || max_m <= 0) {
+        return;
+    }
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
+    #pragma omp parallel num_threads(nt) if(nt > 1 && k_sub >= 16)
+#else
+    (void)n_threads;
+#endif
+    {
+        struct NodeState {
+            double v_cur;
+            double v_prev;
+            double w;
+            int32_t stamp;
+        };
+        std::vector<NodeState> nodes(static_cast<std::size_t>(n), NodeState{0.0, 0.0, 0.0, 0});
+        std::vector<int32_t> active;
+        std::vector<int32_t> next_active;
+        active.reserve(512);
+        next_active.reserve(128);
+        std::vector<double> alphas(static_cast<std::size_t>(max_m), 0.0);
+        std::vector<double> betas(static_cast<std::size_t>(max_m), 0.0);
+        std::vector<double> z_row(static_cast<std::size_t>(max_m), 0.0);
+        int32_t cur_stamp = 0;
+
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int32_t out_i = 0; out_i < k_sub; ++out_i) {
+            const int32_t j = subset_idx ? subset_idx[out_i] : out_i;
+            if (cur_stamp >= 2000000000) {
+                for (auto& ns : nodes) ns.stamp = 0;
+                cur_stamp = 0;
+            }
+            ++cur_stamp;
+            active.clear();
+            next_active.clear();
+
+            nodes[static_cast<std::size_t>(j)] = NodeState{1.0, 0.0, 0.0, cur_stamp};
+            active.push_back(j);
+
+            double b_prev = 0.0;
+            int32_t k_eff = 0;
+            for (int32_t k = 0; k < max_m; ++k) {
+                const std::size_t n_act = active.size();
+                if (k == 0) {
+                    for (std::size_t ai = 0; ai < n_act; ++ai) {
+                        nodes[static_cast<std::size_t>(active[ai])].w = 0.0;
+                    }
+                } else {
+                    for (std::size_t ai = 0; ai < n_act; ++ai) {
+                        NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
+                        ns.w = -b_prev * ns.v_prev;
+                    }
+                }
+
+                for (std::size_t ai = 0; ai < n_act; ++ai) {
+                    const int32_t idx = active[ai];
+                    const double vc = nodes[static_cast<std::size_t>(idx)].v_cur;
+                    const int32_t p0 = indptr[idx];
+                    const int32_t p1 = indptr[idx + 1];
+                    for (int32_t p = p0; p < p1; ++p) {
+                        const int32_t col = indices[p];
+                        NodeState& nc = nodes[static_cast<std::size_t>(col)];
+                        if (nc.stamp != cur_stamp) {
+                            nc.stamp = cur_stamp;
+                            nc.v_cur = 0.0;
+                            nc.v_prev = 0.0;
+                            nc.w = data[p] * vc;
+                            next_active.push_back(col);
+                        } else {
+                            nc.w += data[p] * vc;
+                        }
+                    }
+                }
+                if (!next_active.empty()) {
+                    active.insert(active.end(), next_active.begin(), next_active.end());
+                    next_active.clear();
+                }
+
+                double a_val = 0.0;
+                for (std::size_t ai = 0; ai < n_act; ++ai) {
+                    const NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
+                    a_val += ns.v_cur * ns.w;
+                }
+                alphas[static_cast<std::size_t>(k)] = a_val;
+                k_eff = k + 1;
+
+                const std::size_t n_act2 = active.size();
+                double b2 = 0.0;
+                for (std::size_t ai = 0; ai < n_act2; ++ai) {
+                    NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
+                    const double wi = ns.w - a_val * ns.v_cur;
+                    ns.w = wi;
+                    b2 += wi * wi;
+                }
+                const double b_val = std::sqrt(b2);
+                if (k == max_m - 1 || b_val <= 1e-13) {
+                    betas[static_cast<std::size_t>(k)] = 0.0;
+                    break;
+                }
+                betas[static_cast<std::size_t>(k)] = b_val;
+
+                if (tol_res > 0.0 && k >= 5) {
+                    const double s_eff = (s_probe > 0.0) ? s_probe : 0.05;
+                    double c_sc = alphas[0] + s_eff;
+                    if (c_sc > 1e-12) {
+                        double prod_sc = 1.0;
+                        double q_sc = 1.0 / c_sc;
+                        double d_last = q_sc;
+                        bool ok_sc = true;
+                        for (int32_t ii = 1; ii < k_eff; ++ii) {
+                            const double b_im1 = betas[static_cast<std::size_t>(ii - 1)];
+                            const double ratio_sc = b_im1 / c_sc;
+                            prod_sc *= ratio_sc * ratio_sc;
+                            c_sc = (alphas[static_cast<std::size_t>(ii)] + s_eff) - b_im1 * ratio_sc;
+                            if (!(c_sc > 1e-12) || !std::isfinite(prod_sc)) {
+                                ok_sc = false;
+                                break;
+                            }
+                            d_last = prod_sc / c_sc;
+                            q_sc += d_last;
+                        }
+                        if (ok_sc) {
+                            const double a_cur = std::max(1e-12, 1.0 - s_eff + s_eff * s_eff * q_sc);
+                            if ((s_eff * s_eff * std::abs(d_last)) <= tol_res * a_cur) {
+                                betas[static_cast<std::size_t>(k)] = 0.0;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                const double inv_b = 1.0 / b_val;
+                for (std::size_t ai = 0; ai < n_act2; ++ai) {
+                    NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
+                    ns.v_prev = ns.v_cur;
+                    ns.v_cur = ns.w * inv_b;
+                }
+                b_prev = b_val;
+            }
+
+            tql_first_row(k_eff, alphas.data(), betas.data(), z_row.data());
+            const std::size_t base = static_cast<std::size_t>(out_i) * static_cast<std::size_t>(max_m);
+            for (int32_t r = 0; r < k_eff; ++r) {
+                out_th[base + static_cast<std::size_t>(r)] = alphas[static_cast<std::size_t>(r)];
+                out_w[base + static_cast<std::size_t>(r)] = z_row[static_cast<std::size_t>(r)];
+            }
+            for (int32_t r = k_eff; r < max_m; ++r) {
+                out_th[base + static_cast<std::size_t>(r)] = 0.0;
+                out_w[base + static_cast<std::size_t>(r)] = 0.0;
+            }
+            out_k[out_i] = k_eff;
+        }
+    }
+}
+
+void apsidal_csr_local_lanczos_f64(
+    const double* data,
+    const int32_t* indices,
+    const int32_t* indptr,
+    int32_t n,
+    int32_t max_m,
+    double s_probe,
+    double tol_res,
+    double* out_th,
+    double* out_w,
+    int32_t* out_k,
+    int32_t n_threads
+) {
+    csr_local_lanczos_impl(
+        data, indices, indptr, n, nullptr, n, max_m, s_probe, tol_res,
+        out_th, out_w, out_k, n_threads
+    );
+}
+
+void apsidal_csr_local_lanczos_subset_f64(
+    const double* data,
+    const int32_t* indices,
+    const int32_t* indptr,
+    int32_t n,
+    const int32_t* subset_idx,
+    int32_t k_sub,
+    int32_t max_m,
+    double s_probe,
+    double tol_res,
+    double* out_th,
+    double* out_w,
+    int32_t* out_k,
+    int32_t n_threads
+) {
+    csr_local_lanczos_impl(
+        data, indices, indptr, n, subset_idx, k_sub, max_m, s_probe, tol_res,
+        out_th, out_w, out_k, n_threads
+    );
+}
+
+int32_t apsidal_csr_lanczos_f64(
+    const double* data,
+    const int32_t* indices,
+    const int32_t* indptr,
+    int32_t n,
+    const double* v0,
+    int32_t max_M,
+    double* out_V,
+    double* out_alphas,
+    double* out_betas,
+    double* out_norm,
+    int32_t n_threads
+) {
+    if (n <= 0 || max_M <= 0) {
+        *out_norm = 0.0;
+        return 0;
+    }
+    constexpr int32_t CHUNK = 4096;
+    const int32_t n_chunks = (n + CHUNK - 1) / CHUNK;
+    std::vector<double> chunk_sums(static_cast<std::size_t>(n_chunks), 0.0);
+    std::vector<double> w(static_cast<std::size_t>(n), 0.0);
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
+#else
+    (void)n_threads;
+#endif
+
+    // Deterministic fixed-chunk norm of v0
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_chunks >= 2)
+#endif
+    for (int32_t c = 0; c < n_chunks; ++c) {
+        const int32_t i0 = c * CHUNK;
+        const int32_t i1 = std::min(n, i0 + CHUNK);
+        double acc = 0.0;
+        for (int32_t i = i0; i < i1; ++i) {
+            acc += v0[i] * v0[i];
+        }
+        chunk_sums[static_cast<std::size_t>(c)] = acc;
+    }
+    double nrm2 = 0.0;
+    for (int32_t c = 0; c < n_chunks; ++c) {
+        nrm2 += chunk_sums[static_cast<std::size_t>(c)];
+    }
+    const double nrm = std::sqrt(nrm2);
+    *out_norm = nrm;
+    if (nrm <= 1e-30) {
+        return 0;
+    }
+    const double inv_nrm = 1.0 / nrm;
+    for (int32_t i = 0; i < n; ++i) {
+        out_V[i] = v0[i] * inv_nrm;
+    }
+
+    double b_prev = 0.0;
+    int32_t k_eff = 0;
+    for (int32_t k = 0; k < max_M; ++k) {
+        const double* u_cur = out_V + static_cast<std::size_t>(k) * static_cast<std::size_t>(n);
+        const double* u_prev = (k > 0) ? (out_V + static_cast<std::size_t>(k - 1) * static_cast<std::size_t>(n)) : nullptr;
+
+        // Row-parallel SpMV + deterministic chunk dot(u_cur, w)
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_chunks >= 2)
+#endif
+        for (int32_t c = 0; c < n_chunks; ++c) {
+            const int32_t i0 = c * CHUNK;
+            const int32_t i1 = std::min(n, i0 + CHUNK);
+            double acc = 0.0;
+            for (int32_t i = i0; i < i1; ++i) {
+                const int32_t p0 = indptr[i];
+                const int32_t p1 = indptr[i + 1];
+                double sum = (u_prev != nullptr) ? (-b_prev * u_prev[i]) : 0.0;
+                for (int32_t p = p0; p < p1; ++p) {
+                    sum += data[p] * u_cur[indices[p]];
+                }
+                w[static_cast<std::size_t>(i)] = sum;
+                acc += u_cur[i] * sum;
+            }
+            chunk_sums[static_cast<std::size_t>(c)] = acc;
+        }
+        double a_val = 0.0;
+        for (int32_t c = 0; c < n_chunks; ++c) {
+            a_val += chunk_sums[static_cast<std::size_t>(c)];
+        }
+        out_alphas[k] = a_val;
+        k_eff = k + 1;
+
+        if (k == max_M - 1) {
+            break;
+        }
+
+        // Subtract a_val * u_cur and compute deterministic chunk norm(w)
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_chunks >= 2)
+#endif
+        for (int32_t c = 0; c < n_chunks; ++c) {
+            const int32_t i0 = c * CHUNK;
+            const int32_t i1 = std::min(n, i0 + CHUNK);
+            double acc = 0.0;
+            for (int32_t i = i0; i < i1; ++i) {
+                const double wi = w[static_cast<std::size_t>(i)] - a_val * u_cur[i];
+                w[static_cast<std::size_t>(i)] = wi;
+                acc += wi * wi;
+            }
+            chunk_sums[static_cast<std::size_t>(c)] = acc;
+        }
+        double b2 = 0.0;
+        for (int32_t c = 0; c < n_chunks; ++c) {
+            b2 += chunk_sums[static_cast<std::size_t>(c)];
+        }
+        const double b_val = std::sqrt(b2);
+        if (b_val <= 1e-13) {
+            break;
+        }
+        out_betas[k] = b_val;
+        const double inv_b = 1.0 / b_val;
+        double* u_next = out_V + static_cast<std::size_t>(k + 1) * static_cast<std::size_t>(n);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n >= 4096)
+#endif
+        for (int32_t i = 0; i < n; ++i) {
+            u_next[i] = w[static_cast<std::size_t>(i)] * inv_b;
+        }
+        b_prev = b_val;
+    }
+    return k_eff;
 }
 
 int32_t apsidal_has_openmp(void) {

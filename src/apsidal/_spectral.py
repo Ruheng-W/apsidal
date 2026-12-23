@@ -13,7 +13,8 @@ from typing import Any
 
 import numpy as np
 import scipy.sparse as sp
-from scipy.linalg import blas, cholesky, eigh, solve_triangular
+from scipy.linalg import blas, cholesky, eigh, eigh_tridiagonal, solve_triangular
+from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import LinearOperator
 
 from . import _native
@@ -24,8 +25,8 @@ _EIGH_CACHE: OrderedDict[tuple[Any, ...], tuple[int, "SpectralLD"]] = OrderedDic
 _EIGH_CACHE_LOCK = threading.Lock()
 
 _DENSE_MAX_P = 32768
-_SPARSE_MEM_SHARE = 0.25                  # Max share of measured available RAM for sparse Block-Krylov workspace
-_SPARSE_DENSE_EIGH_MAX_BYTES = 64_000_000 # 64 MB dense eigh shortcut for scipy.sparse (exact algebraic equivalent)
+_SPARSE_MEM_SHARE = 0.25                  # Max share of measured available RAM for sparse solver workspace
+_SPARSE_DENSE_EIGH_MAX_BYTES = 64_000_000 # Hardware RAM crossover for dense eigh vs full-spectrum Lanczos
 
 
 def _available_memory_bytes() -> int:
@@ -149,6 +150,7 @@ class FactoredLD:
             sub[same] = 1.0
         return sub
 
+
     def r_sq_matmat(self, V: np.ndarray) -> np.ndarray:
         """Compute (R * R) @ V without materializing a dense p x p matrix."""
         V_arr = np.asarray(V, dtype=np.float64)
@@ -235,6 +237,10 @@ class SpectralLD:
     ritz_residual: float = 0.0
     rank_memory_capped: bool = False
     rank_stop_reason: str = ""
+    _blocks: tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], ...] | None = None
+    _iso_snp_idx: np.ndarray | None = None
+    _iso_mode_idx: np.ndarray | None = None
+    _lanczos: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.p == 0:
@@ -243,6 +249,14 @@ class SpectralLD:
     @property
     def is_thin(self) -> bool:
         return self.n_null_implicit > 0
+
+    @property
+    def is_block_diag(self) -> bool:
+        return self._blocks is not None
+
+    @property
+    def is_lanczos(self) -> bool:
+        return self._lanczos is not None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -277,6 +291,7 @@ class SpectralLD:
         if isinstance(op, LinearOperator):
             return np.asarray(op.matmat(V_arr), dtype=np.float64)
         raise RuntimeError("SpectralLD has neither dense R nor matrix-free operator")
+
 
     def r_sq_matmat(self, V: np.ndarray) -> np.ndarray:
         """Compute (R * R) @ V without materializing a dense p x p matrix for matrix-free LD."""
@@ -364,11 +379,183 @@ class SpectralLD:
             return self.columns(i2)[i1, :]
         raise RuntimeError("SpectralLD has neither dense R nor matrix-free operator")
 
+    def ut_matvec(self, v: np.ndarray) -> np.ndarray:
+        if self._blocks is None:
+            return self.U.T @ v
+        out = np.zeros(self.lam.shape[0], dtype=np.float64)
+        for snp_idx, mode_idx, U_m, _ in self._blocks:
+            out[mode_idx] = U_m.T @ v[snp_idx]
+        if self._iso_snp_idx is not None and self._iso_mode_idx is not None and self._iso_snp_idx.size > 0:
+            out[self._iso_mode_idx] = v[self._iso_snp_idx]
+        return out
+
+    def u_matvec(self, x: np.ndarray) -> np.ndarray:
+        if self._blocks is None:
+            return self.U @ x
+        out = np.zeros(self.p, dtype=np.float64)
+        for snp_idx, mode_idx, U_m, _ in self._blocks:
+            out[snp_idx] = U_m @ x[mode_idx]
+        if self._iso_snp_idx is not None and self._iso_mode_idx is not None and self._iso_snp_idx.size > 0:
+            out[self._iso_snp_idx] = x[self._iso_mode_idx]
+        return out
+
+    def u2_matvec(self, w: np.ndarray) -> np.ndarray:
+        if self._blocks is None:
+            return self.U2 @ w
+        out = np.zeros(self.p, dtype=np.float64)
+        for snp_idx, mode_idx, _, U2_m in self._blocks:
+            out[snp_idx] = U2_m @ w[mode_idx]
+        if self._iso_snp_idx is not None and self._iso_mode_idx is not None and self._iso_snp_idx.size > 0:
+            out[self._iso_snp_idx] = w[self._iso_mode_idx]
+        return out
+
+    def u_row(self, j: int) -> np.ndarray:
+        if self._blocks is None:
+            return self.U[j]
+        out = np.zeros(self.lam.shape[0], dtype=np.float64)
+        if self._iso_snp_idx is not None and self._iso_mode_idx is not None and self._iso_snp_idx.size > 0:
+            pos = int(np.searchsorted(self._iso_snp_idx, j))
+            if pos < self._iso_snp_idx.size and int(self._iso_snp_idx[pos]) == j:
+                out[int(self._iso_mode_idx[pos])] = 1.0
+                return out
+        for snp_idx, mode_idx, U_m, _ in self._blocks:
+            pos = int(np.searchsorted(snp_idx, j))
+            if pos < snp_idx.size and int(snp_idx[pos]) == j:
+                out[mode_idx] = U_m[pos]
+                return out
+        return out
+
+    def ut_sparse_matvec(self, alpha: np.ndarray, vals: np.ndarray) -> np.ndarray:
+        nz = np.flatnonzero(alpha > 1e-12)
+        if nz.size == 0:
+            return np.zeros(self.lam.shape[0], dtype=np.float64)
+        if self._blocks is None:
+            if nz.size == 1:
+                j = int(nz[0])
+                return self.U[j] * float(alpha[j] * vals[j])
+            if nz.size < (self.p >> 2):
+                return (alpha[nz] * vals[nz]) @ self.U[nz]
+            return (alpha * vals) @ self.U
+        w_full = np.zeros(self.p, dtype=np.float64)
+        w_full[nz] = alpha[nz] * vals[nz]
+        return self.ut_matvec(w_full)
+
+    def u2_weighted_sum(self, alpha: np.ndarray, mu2: np.ndarray, ql: float = 1.0) -> np.ndarray:
+        nz = np.flatnonzero(alpha > 1e-12)
+        if nz.size == 0 or ql <= 0.0:
+            return np.zeros(self.lam.shape[0], dtype=np.float64)
+        if self._blocks is None:
+            if nz.size == 1:
+                j = int(nz[0])
+                return self.U2[j] * (ql * float(alpha[j] * mu2[j]))
+            if nz.size < (self.p >> 2):
+                return (ql * alpha[nz] * mu2[nz]) @ self.U2[nz]
+            return (ql * alpha * mu2) @ self.U2
+        w_full = np.zeros(self.p, dtype=np.float64)
+        w_full[nz] = ql * alpha[nz] * mu2[nz]
+        out = np.zeros(self.lam.shape[0], dtype=np.float64)
+        for snp_idx, mode_idx, _, U2_m in self._blocks:
+            ws = w_full[snp_idx]
+            if np.any(ws != 0.0):
+                out[mode_idx] = ws @ U2_m
+        if self._iso_snp_idx is not None and self._iso_mode_idx is not None and self._iso_snp_idx.size > 0:
+            out[self._iso_mode_idx] = w_full[self._iso_snp_idx]
+        return out
+
+    def lanczos_diag(self, fn: Any) -> np.ndarray:
+        assert self._lanczos is not None
+        return np.sum(self._lanczos["loc_w"] * fn(self._lanczos["loc_th"]), axis=1)
+
+    def lanczos_basis(
+        self,
+        v: np.ndarray,
+        max_M: int = 96,
+        n_threads: int = 1,
+        use_native: bool = True,
+    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        assert self._lanczos is not None
+        v_arr = np.ascontiguousarray(v, dtype=np.float64).ravel()
+        m_cap = min(int(max_M), self.p)
+        nat = (
+            _native.csr_lanczos(
+                self._lanczos["csr_data"],
+                self._lanczos["csr_indices"],
+                self._lanczos["csr_indptr"],
+                v_arr,
+                m_cap,
+                n_threads=n_threads,
+            )
+            if use_native and _native.native_available()
+            else None
+        )
+        if nat is not None:
+            nrm, V, alphas, betas = nat
+            if nrm <= 1e-30 or alphas.size == 0:
+                return 0.0, np.zeros((0, self.p), dtype=np.float64), np.array([1.0]), np.array([[1.0]])
+            if alphas.size == 1:
+                return nrm, V, alphas, np.array([[1.0]])
+            th, Z = eigh_tridiagonal(alphas, betas, check_finite=False)
+            return nrm, V, th, Z
+        nrm = float(np.linalg.norm(v_arr))
+        if nrm <= 1e-30:
+            return 0.0, np.zeros((0, self.p), dtype=np.float64), np.array([1.0]), np.array([[1.0]])
+        R_op = self._ld_op
+        V = np.empty((m_cap, self.p), dtype=np.float64)
+        u = v_arr / nrm
+        u_prev = np.zeros(self.p, dtype=np.float64)
+        alphas_l: list[float] = []
+        betas_l: list[float] = []
+        b_prev = 0.0
+        k_eff = 0
+        for k in range(m_cap):
+            V[k] = u
+            w = np.asarray(R_op @ u, dtype=np.float64).ravel() - (b_prev * u_prev if k > 0 else 0.0)
+            a = float(np.dot(u, w))
+            alphas_l.append(a)
+            w -= a * u
+            k_eff = k + 1
+            if k < m_cap - 1:
+                b = float(np.linalg.norm(w))
+                if b <= 1e-13:
+                    break
+                betas_l.append(b)
+                u_prev = u
+                u = w / b
+                b_prev = b
+        V = V[:k_eff]
+        if k_eff == 1:
+            return nrm, V, np.array(alphas_l, dtype=np.float64), np.array([[1.0]])
+        th, Z = eigh_tridiagonal(
+            np.array(alphas_l, dtype=np.float64),
+            np.array(betas_l, dtype=np.float64),
+            check_finite=False,
+        )
+        return nrm, V, th, Z
+
+    def lanczos_apply(
+        self,
+        v: np.ndarray,
+        fn: Any,
+        max_M: int = 96,
+        basis: tuple[float, np.ndarray, np.ndarray, np.ndarray] | None = None,
+        n_threads: int = 1,
+        use_native: bool = True,
+    ) -> np.ndarray:
+        nrm, V, th, Z = (
+            self.lanczos_basis(v, max_M=max_M, n_threads=n_threads, use_native=use_native)
+            if basis is None
+            else basis
+        )
+        if nrm <= 1e-30 or V.shape[0] == 0:
+            return np.zeros(self.p, dtype=np.float64)
+        c = Z @ (Z[0, :] * fn(th))
+        return nrm * (c @ V)
+
     def precision_diag(self, inv_d: np.ndarray, inv_d_tail: float = 0.0) -> np.ndarray:
         if not self.is_thin:
-            return self.U2 @ inv_d
+            return self.u2_matvec(inv_d)
         rem = 1.0 - self.u2_row_sum
-        return self.U2 @ inv_d + rem * inv_d_tail
+        return self.u2_matvec(inv_d) + rem * inv_d_tail
 
     def precision_matvec(
         self,
@@ -378,8 +565,8 @@ class SpectralLD:
         inv_d_tail: float = 0.0,
     ) -> np.ndarray:
         if not self.is_thin:
-            return self.U @ (uz * inv_d)
-        return self.U @ (uz * (inv_d - inv_d_tail)) + inv_d_tail * z_vec
+            return self.u_matvec(uz * inv_d)
+        return self.u_matvec(uz * (inv_d - inv_d_tail)) + inv_d_tail * z_vec
 
     def a_diag(
         self,
@@ -390,11 +577,11 @@ class SpectralLD:
     ) -> np.ndarray:
         lt = self.lam_tail if lam_tail_eff is None else float(lam_tail_eff)
         if not self.is_thin or lt <= 0.0:
-            return self.U2 @ ((lam_clean * lam_clean) * inv_d)
+            return self.u2_matvec((lam_clean * lam_clean) * inv_d)
         w_top = (lam_clean * lam_clean) * inv_d
         w_tail = self.lam_tail * inv_d_tail
         # Exact continuous extension of the unit-diagonal c0 == 0 formula as lt -> lam_tail.
-        base = self.U2 @ (w_top - lam_clean * w_tail) + w_tail
+        base = self.u2_matvec(w_top - lam_clean * w_tail) + w_tail
         dl2 = lt * lt - self.lam_tail * self.lam_tail
         if dl2 != 0.0:
             base = base + (dl2 * inv_d_tail) * (1.0 - self.u2_row_sum)
@@ -411,23 +598,23 @@ class SpectralLD:
     ) -> np.ndarray:
         lt = self.lam_tail if lam_tail_eff is None else float(lam_tail_eff)
         if not self.is_thin or lt <= 0.0 or r_vec is None:
-            return self.U @ ((lam_clean * inv_d) * ur)
+            return self.u_matvec((lam_clean * inv_d) * ur)
         w = lam_clean * inv_d
         w_tail = lt * inv_d_tail
-        return self.U @ ((w - w_tail) * ur) + w_tail * r_vec
+        return self.u_matvec((w - w_tail) * ur) + w_tail * r_vec
 
     def rp_diag(self, lam_clean: np.ndarray, inv_d: np.ndarray, inv_d_tail: float = 0.0) -> np.ndarray:
         if not self.is_thin or self.lam_tail <= 0.0:
-            return self.U2 @ (lam_clean * inv_d)
+            return self.u2_matvec(lam_clean * inv_d)
         w = lam_clean * inv_d
         w_tail = self.lam_tail * inv_d_tail
-        return self.U2 @ (w - w_tail) + w_tail
+        return self.u2_matvec(w - w_tail) + w_tail
 
     def tail_energy_from_z(self, z_vec: np.ndarray, uz: np.ndarray) -> float:
         if not self.is_thin:
             return 0.0
-        r = z_vec - self.U @ uz
-        r = r - self.U @ (self.U.T @ r)
+        r = z_vec - self.u_matvec(uz)
+        r = r - self.u_matvec(self.ut_matvec(r))
         return float(np.dot(r, r))
 
 
@@ -637,6 +824,12 @@ def _cache_put(key: tuple[Any, ...], spec: SpectralLD) -> None:
         + spec.is_isolated.nbytes
         + (spec.u2_row_sum.nbytes if spec.u2_row_sum is not None else 0)
         + (spec.r2_diag.nbytes if spec.r2_diag is not None else 0)
+        + (sum(b[2].nbytes + b[3].nbytes for b in spec._blocks) if spec._blocks is not None else 0)
+        + (
+            (spec._lanczos["loc_th"].nbytes + spec._lanczos["loc_w"].nbytes)
+            if spec._lanczos is not None
+            else 0
+        )
     )
     with _EIGH_CACHE_LOCK:
         # Concurrent misses on one LD matrix each store the same key: release the entry being replaced.
@@ -1025,7 +1218,7 @@ def _subspace_eigh(
         U_k = Q_all[:, -k_take:]
         RU_k = Y_all[:, -k_take:]
         scale = max(1.0, float(np.max(np.abs(ev_k))))
-        if l_dim > k_take and k_take < n_dim:
+        if ev_all.size > k_take and k_take < n_dim:
             cut_val = float(ev_all[-(k_take + 1)])
             if abs(float(ev_k[0]) - cut_val) <= 1e-6 * scale:
                 keep = ev_k > cut_val + 1e-6 * scale
@@ -1180,6 +1373,560 @@ def _subspace_eigh(
     return _trim_ties(ev, Q0, Y0)
 
 
+
+def _stieltjes_compress(
+    thetas: np.ndarray,
+    weights: np.ndarray,
+    B: int = 48,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact discrete Stieltjes/Lanczos reduction of weighted spectral atoms to <= B Gauss nodes."""
+    x = np.asarray(thetas, dtype=np.float64).ravel()
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    nz = w > 0.0
+    if not np.any(nz):
+        return np.array([1.0], dtype=np.float64), np.array([0.0], dtype=np.float64)
+    x = x[nz]
+    w = w[nz]
+    w_sum = float(np.sum(w))
+    if w_sum <= 0.0:
+        return np.array([1.0], dtype=np.float64), np.array([0.0], dtype=np.float64)
+    wn = w / w_sum
+    q_cur = np.ones_like(x)
+    q_prev = np.zeros_like(x)
+    alphas: list[float] = []
+    betas: list[float] = []
+    b_prev = 0.0
+    for k in range(B):
+        xq = x * q_cur
+        a = float(np.dot(wn, q_cur * xq))
+        alphas.append(a)
+        r = xq - a * q_cur - (b_prev * q_prev if k > 0 else 0.0)
+        b = math.sqrt(max(0.0, float(np.dot(wn, r * r))))
+        if k < B - 1:
+            if b <= 1e-13:
+                break
+            betas.append(b)
+            q_prev = q_cur
+            q_cur = r / b
+            b_prev = b
+    if len(alphas) == 1:
+        return np.array(alphas, dtype=np.float64), np.array([w_sum], dtype=np.float64)
+    th, Z = eigh_tridiagonal(
+        np.array(alphas, dtype=np.float64),
+        np.array(betas, dtype=np.float64),
+        check_finite=False,
+    )
+    return th, w_sum * (Z[0, :] * Z[0, :])
+
+
+def _local_lanczos_python(
+    R_csr: sp.csr_matrix,
+    max_m: int = 48,
+    s_probe: float = 0.05,
+    tol_res: float = 1e-3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-Python vectorized SciPy SpGEMM exact fallback for per-SNP local Lanczos on symmetric CSR."""
+    n = int(R_csr.shape[0])
+    out_th = np.zeros((n, max_m), dtype=np.float64)
+    out_w = np.zeros((n, max_m), dtype=np.float64)
+    batch_tile = 512
+    for j0 in range(0, n, batch_tile):
+        j1 = min(n, j0 + batch_tile)
+        b_cnt = j1 - j0
+        active_global = np.arange(j0, j1, dtype=np.int64)
+        alphas_mat = np.zeros((b_cnt, max_m), dtype=np.float64)
+        betas_mat = np.zeros((b_cnt, max_m), dtype=np.float64)
+        k_len = np.zeros(b_cnt, dtype=np.int32)
+        active_local = np.arange(b_cnt, dtype=np.int64)
+
+        V_cur = sp.csc_matrix(
+            (np.ones(b_cnt, dtype=np.float64), (active_global, np.arange(b_cnt, dtype=np.int64))),
+            shape=(n, b_cnt),
+        )
+        V_prev: sp.csc_matrix | None = None
+        b_prev: np.ndarray | None = None
+        for k in range(max_m):
+            if active_local.size == 0:
+                break
+            W = (R_csr @ V_cur).tocsc()
+            if k > 0 and V_prev is not None and b_prev is not None:
+                vp_sc = V_prev.copy()
+                cnt_p = np.diff(vp_sc.indptr)
+                if cnt_p.size > 0:
+                    vp_sc.data *= np.repeat(b_prev, cnt_p)
+                W = (W - vp_sc).tocsc()
+            a_vec = np.asarray(V_cur.multiply(W).sum(axis=0)).ravel()
+            alphas_mat[active_local, k] = a_vec
+            k_len[active_local] = k + 1
+
+            vc_sc = V_cur.copy()
+            cnt_c = np.diff(vc_sc.indptr)
+            if cnt_c.size > 0:
+                vc_sc.data *= np.repeat(a_vec, cnt_c)
+            W = (W - vc_sc).tocsc()
+            b_vec = np.sqrt(np.maximum(0.0, np.asarray(W.multiply(W).sum(axis=0)).ravel()))
+
+            if k == max_m - 1:
+                break
+            still = b_vec > 1e-13
+            betas_mat[active_local, k] = b_vec
+
+            if tol_res > 0.0 and k >= 5:
+                s_eff = s_probe if s_probe > 0.0 else 0.05
+                al_sub = alphas_mat[active_local, : k + 1]
+                be_sub = betas_mat[active_local, :k]
+                c_sc = al_sub[:, 0] + s_eff
+                ok_sc = still & (c_sc > 1e-12)
+                prod_sc = np.ones_like(c_sc)
+                q_sc = np.where(ok_sc, 1.0 / np.where(ok_sc, c_sc, 1.0), 0.0)
+                d_last = q_sc.copy()
+                for ii in range(1, k + 1):
+                    bi = be_sub[:, ii - 1]
+                    ratio_sc = np.where(ok_sc, bi / np.where(ok_sc, c_sc, 1.0), 0.0)
+                    prod_sc = np.where(ok_sc, prod_sc * ratio_sc * ratio_sc, 0.0)
+                    c_sc = (al_sub[:, ii] + s_eff) - bi * ratio_sc
+                    ok_sc = ok_sc & (c_sc > 1e-12) & np.isfinite(prod_sc)
+                    d_last = np.where(ok_sc, prod_sc / np.where(ok_sc, c_sc, 1.0), d_last)
+                    q_sc = np.where(ok_sc, q_sc + d_last, q_sc)
+                a_cur = np.maximum(1e-12, 1.0 - s_eff + s_eff * s_eff * q_sc)
+                conv_sc = ok_sc & ((s_eff * s_eff * np.abs(d_last)) <= tol_res * a_cur)
+                if bool(np.any(conv_sc)):
+                    betas_mat[active_local[conv_sc], k] = 0.0
+                still = still & (~conv_sc)
+
+            keep_idx = np.flatnonzero(still)
+            if keep_idx.size == 0:
+                break
+            if keep_idx.size < active_local.size:
+                V_prev = V_cur[:, keep_idx].tocsc()
+                W = W[:, keep_idx].tocsc()
+                b_next = b_vec[keep_idx]
+                active_local = active_local[keep_idx]
+            else:
+                V_prev = V_cur
+                b_next = b_vec
+            inv_b = 1.0 / b_next
+            cnt_w = np.diff(W.indptr)
+            W.data *= np.repeat(inv_b, cnt_w)
+            V_cur = W
+            b_prev = b_next
+
+        for loc in range(b_cnt):
+            j = j0 + loc
+            ke = int(k_len[loc])
+            if ke == 1:
+                out_th[j, 0] = alphas_mat[loc, 0]
+                out_w[j, 0] = 1.0
+            else:
+                th, Z = eigh_tridiagonal(
+                    alphas_mat[loc, :ke],
+                    betas_mat[loc, : ke - 1],
+                    check_finite=False,
+                )
+                wt = Z[0, :] * Z[0, :]
+                wt_s = float(np.sum(wt))
+                if wt_s > 0.0:
+                    wt /= wt_s
+                out_th[j, :ke] = th
+                out_w[j, :ke] = wt
+    return out_th, out_w
+
+
+def _prepare_lanczos_ld(
+    R_sym: sp.csr_matrix,
+    iso_mask: np.ndarray,
+    r2_diag_exact: np.ndarray,
+    n_threads: int = 1,
+) -> SpectralLD:
+    """Full-spectrum matrix-free local+global Lanczos representation for large sparse LD matrices."""
+    p = int(R_sym.shape[0])
+    iso_idx = np.flatnonzero(iso_mask)
+    cpl_idx = np.flatnonzero(~iso_mask)
+    n_iso = int(iso_idx.size)
+    n_cpl = int(cpl_idx.size)
+    max_m = 48
+    s_probe = 0.05
+    tol_res = 1e-3
+
+    loc_th = np.zeros((p, max_m), dtype=np.float64)
+    loc_w = np.zeros((p, max_m), dtype=np.float64)
+    if n_iso > 0:
+        loc_th[iso_idx, 0] = 1.0
+        loc_w[iso_idx, 0] = 1.0
+
+    if n_cpl > 0:
+        op_cpl = R_sym if n_iso == 0 else R_sym[cpl_idx, :][:, cpl_idx].tocsr()
+        nat = (
+            _native.csr_local_lanczos(
+                op_cpl.data,
+                op_cpl.indices,
+                op_cpl.indptr,
+                n_cpl,
+                max_m,
+                s_probe=s_probe,
+                tol_res=tol_res,
+                n_threads=n_threads,
+            )
+            if _native.native_available()
+            else None
+        )
+        if nat is not None:
+            th_c, w_c, _ = nat
+        else:
+            th_c, w_c = _local_lanczos_python(op_cpl, max_m=max_m, s_probe=s_probe, tol_res=tol_res)
+        if n_iso == 0:
+            loc_th = th_c
+            loc_w = w_c
+        else:
+            loc_th[cpl_idx] = th_c
+            loc_w[cpl_idx] = w_c
+        dos_lam, dos_w = _stieltjes_compress(th_c, w_c, B=max_m)
+    else:
+        dos_lam = np.array([1.0], dtype=np.float64)
+        dos_w = np.array([float(n_iso)], dtype=np.float64)
+
+    lam_min_raw = float(np.min(dos_lam)) if dos_lam.size > 0 else 1.0
+    if n_iso > 0:
+        lam_min_raw = min(lam_min_raw, 1.0)
+    lam_max = max(1.0, float(np.max(dos_lam)) if dos_lam.size > 0 else 1.0)
+    tol_pos = 1e-10 * lam_max
+
+    lam_pos_d = np.where(dos_lam > tol_pos, dos_lam, 0.0)
+    sqrt_sum = float(np.dot(dos_w, np.sqrt(lam_pos_d))) + float(n_iso)
+    lam_sum = float(np.dot(dos_w, lam_pos_d)) + float(n_iso)
+    m_eff = float(np.clip((sqrt_sum * sqrt_sum) / max(lam_sum, 1e-12), 1.0, float(p)))
+    rank_pos = int(round(float(np.sum(dos_w[dos_lam > tol_pos])))) + n_iso
+
+    csr_data = np.ascontiguousarray(R_sym.data, dtype=np.float64)
+    csr_indices = np.ascontiguousarray(R_sym.indices, dtype=np.int32)
+    csr_indptr = np.ascontiguousarray(R_sym.indptr, dtype=np.int32)
+
+    return SpectralLD(
+        R=None,
+        U=np.zeros((p, 0), dtype=np.float64),
+        U2=np.zeros((p, 0), dtype=np.float64),
+        lam=dos_lam.copy(),
+        is_isolated=np.zeros(dos_lam.size, dtype=bool),
+        lam_min_raw=lam_min_raw,
+        m_eff=m_eff,
+        rank_pos=max(1, min(p, rank_pos)),
+        p=p,
+        n_null_implicit=0,
+        lam_tail=0.0,
+        u2_row_sum=None,
+        r2_diag=r2_diag_exact,
+        ritz_residual=0.0,
+        rank_memory_capped=False,
+        rank_stop_reason="full_spectrum_lanczos",
+        _ld_op=R_sym,
+        _lanczos={
+            "loc_th": loc_th,
+            "loc_w": loc_w,
+            "dos_lam": dos_lam,
+            "dos_w": dos_w,
+            "lam_max": lam_max,
+            "is_isolated_snp": iso_mask.copy(),
+            "n_cpl": n_cpl,
+            "n_iso": n_iso,
+            "csr_data": csr_data,
+            "csr_indices": csr_indices,
+            "csr_indptr": csr_indptr,
+        },
+    )
+
+
+def fit_spectral_basis_is_decoupled(
+    lam_dos: np.ndarray,
+    w_dos: np.ndarray,
+    q_terms: list[tuple[np.ndarray, np.ndarray]],
+    p_tot: float,
+    lam_min_raw: float = 0.0,
+    allow_tau: bool = True,
+    allow_res: bool = True,
+    apply_tau_lr_shrink: bool = True,
+) -> np.ndarray:
+    """Exact decoupled Gaussian IS-MLE for full-spectrum matrix-free Lanczos operators.
+
+    Minimizes (1/w_tot) * (sum_b w_dos[b] * log d(lam_dos[b]) + sum_k Q[k] / d(lam_q[k]))
+    with exact nullspace pooling, H0->H1->H2 / Fisher-orthogonal identifiability shrinkage,
+    and smooth logistic tau2 shrinkage matching fit_spectral_basis_is().
+    Returns [a0, a_res, a1] (or [a0, a_res, a1, tau2] if allow_tau).
+    """
+    from scipy.optimize import minimize
+
+    w_tot = max(1e-12, float(np.sum(w_dos)))
+    K = float(p_tot)
+    ld_raw = np.asarray(lam_dos, dtype=np.float64)
+    wd_raw = np.asarray(w_dos, dtype=np.float64)
+    lam_max = max(1e-12, float(np.max(ld_raw)) if ld_raw.size > 0 else 1.0)
+    tol_null = max(1e-5 * lam_max, max(0.0, -float(lam_min_raw)))
+
+    null_d = ld_raw <= tol_null
+    pos_d = ~null_d
+    w0_n = float(np.sum(wd_raw[null_d])) / w_tot
+    ld = ld_raw[pos_d]
+    wn = wd_raw[pos_d] / w_tot
+
+    lq_all = np.concatenate([np.asarray(t[0], dtype=np.float64).ravel() for t in q_terms])
+    Q_all = np.concatenate([np.asarray(t[1], dtype=np.float64).ravel() for t in q_terms])
+    null_q = lq_all <= tol_null
+    pos_q = ~null_q
+    q0_tot_n = max(0.0, float(np.sum(Q_all[null_q]))) / w_tot
+    has_null = w0_n > 1e-12
+    q0_n = (q0_tot_n / w0_n) if has_null else 0.0
+
+    lq = np.maximum(lq_all[pos_q], 0.0)
+    qn = Q_all[pos_q] / w_tot
+    if not has_null and np.any(null_q):
+        # Tiny negative/near-zero Ritz atom when matrix is full-rank: clamp to tol_null
+        lq = np.concatenate((lq, np.full(int(np.sum(null_q)), max(tol_null, 1e-12), dtype=np.float64)))
+        qn = np.concatenate((qn, Q_all[null_q] / w_tot))
+
+    ld2 = ld * ld
+    lq2 = lq * lq
+    rd = (4.0 * ld) / ((1.0 + ld) * (1.0 + ld))
+    rq = (4.0 * lq) / ((1.0 + lq) * (1.0 + lq))
+
+    def _cap(a0: float) -> tuple[float, float]:
+        x = K * a0
+        x2 = x * x
+        inv1 = 1.0 / (1.0 + x2)
+        return x2 * inv1, (2.0 * K * x) * (inv1 * inv1)
+
+    def _solve_sub(
+        use_a0: bool,
+        use_a1: bool,
+        use_res: bool,
+        use_tau: bool,
+        warm: tuple[float, float, float, float] | None = None,
+    ) -> tuple[tuple[float, float, float, float], float]:
+        def unpack(x: np.ndarray) -> tuple[float, float, float, float]:
+            i = 0
+            a0 = float(x[i]) if use_a0 else 0.0
+            i += int(use_a0)
+            u = float(x[i]) if use_res else 0.0
+            i += int(use_res)
+            a1 = float(x[i]) if use_a1 else 1.0
+            i += int(use_a1)
+            t2 = float(x[i]) if use_tau else 0.0
+            return a0, u, a1, t2
+
+        def fg(x: np.ndarray) -> tuple[float, np.ndarray]:
+            a0, u, a1, t2 = unpack(x)
+            c, dc = _cap(a0)
+            lg_d = (ld + (u * c) * rd) if use_res else ld
+            lg_q = (lq + (u * c) * rq) if use_res else lq
+            dd = np.maximum(a0 + a1 * lg_d + (t2 * ld2 if use_tau else 0.0), 1e-12)
+            dq = np.maximum(a0 + a1 * lg_q + (t2 * lq2 if use_tau else 0.0), 1e-12)
+            f = float(np.dot(wn, np.log(dd)) + np.dot(qn, 1.0 / dq))
+            inv_dd = wn / dd
+            inv_dq2 = qn / (dq * dq)
+            if has_null:
+                d0 = max(a0, 1e-12)
+                inv0 = 1.0 / d0
+                f += w0_n * (math.log(d0) + q0_n * inv0)
+            grad: list[float] = []
+            if use_a0:
+                if use_res:
+                    g0 = float(np.dot(inv_dd, 1.0 + (a1 * u * dc) * rd) - np.dot(inv_dq2, 1.0 + (a1 * u * dc) * rq))
+                else:
+                    g0 = float(np.sum(inv_dd) - np.sum(inv_dq2))
+                if has_null:
+                    d0 = max(a0, 1e-12)
+                    inv0 = 1.0 / d0
+                    g0 += w0_n * (inv0 - q0_n * inv0 * inv0)
+                grad.append(g0)
+            if use_res:
+                grad.append(float(np.dot(inv_dd, (a1 * c) * rd) - np.dot(inv_dq2, (a1 * c) * rq)))
+            if use_a1:
+                grad.append(float(np.dot(inv_dd, lg_d) - np.dot(inv_dq2, lg_q)))
+            if use_tau:
+                grad.append(float(np.dot(inv_dd, ld2) - np.dot(inv_dq2, lq2)))
+            return f, np.array(grad, dtype=np.float64)
+
+        bnds: list[tuple[float, float | None]] = []
+        if use_a0:
+            bnds.append((0.0, None))
+        if use_res:
+            bnds.append((0.0, 1.0))
+        if use_a1:
+            bnds.append((1.0, None))
+        if use_tau:
+            bnds.append((0.0, None))
+        if not bnds:
+            f0, _ = fg(np.zeros(0, dtype=np.float64))
+            return (0.0, 0.0, 1.0, 0.0), f0
+
+        starts: list[np.ndarray] = []
+        if warm is not None:
+            ws: list[float] = []
+            if use_a0:
+                ws.append(max(0.0, warm[0]))
+            if use_res:
+                ws.append(min(1.0, max(0.0, warm[1])))
+            if use_a1:
+                ws.append(max(1.0, warm[2]))
+            if use_tau:
+                ws.append(max(0.0, warm[3]))
+            starts.append(np.array(ws, dtype=np.float64))
+        for a0_s, u_s, a1_s, t2_s in (
+            (max(q0_n, 1e-3) if has_null else 1e-3, 0.0, 1.0, 0.0),
+            (max(q0_n, 0.05) if has_null else 0.05, 0.2, 1.0, 0.05),
+        ):
+            sv: list[float] = []
+            if use_a0:
+                sv.append(a0_s)
+            if use_res:
+                sv.append(u_s)
+            if use_a1:
+                sv.append(a1_s)
+            if use_tau:
+                sv.append(t2_s)
+            starts.append(np.array(sv, dtype=np.float64))
+        best_x = starts[0]
+        best_f = np.inf
+        for x0 in starts:
+            r = minimize(fg, x0, jac=True, method="L-BFGS-B", bounds=bnds, options={"maxiter": 80, "ftol": 1e-15, "gtol": 1e-13})
+            if np.all(np.isfinite(r.x)) and float(r.fun) < best_f:
+                best_f = float(r.fun)
+                best_x = r.x
+        a0, u, a1, t2 = unpack(best_x)
+        c_v, _ = _cap(a0)
+        ar = (u * c_v * a1) if use_res else 0.0
+        return (a0, ar, a1, t2), best_f
+
+    def _fit_mode(use_tau: bool, use_res: bool, warm: tuple[float, float, float, float] | None = None) -> tuple[np.ndarray, float]:
+        th3, f3 = _solve_sub(True, True, False, use_tau, warm=warm)
+        if not use_res:
+            out = np.array([th3[0], 0.0, th3[2], th3[3]][: (4 if use_tau else 3)], dtype=np.float64)
+            return out, f3
+        c3_v, _ = _cap(th3[0])
+        if c3_v <= 1e-6:
+            out = np.array([th3[0], 0.0, th3[2], th3[3]][: (4 if use_tau else 3)], dtype=np.float64)
+            return out, f3
+        th4, f4 = _solve_sub(True, True, True, use_tau, warm=(th3[0], 0.5, th3[2], th3[3]))
+        if f3 <= f4:
+            out = np.array([th3[0], 0.0, th3[2], th3[3]][: (4 if use_tau else 3)], dtype=np.float64)
+            return out, f3
+        out = np.array([th4[0], th4[1], th4[2], th4[3]][: (4 if use_tau else 3)], dtype=np.float64)
+        return out, f4
+
+    def _shrink(out_v: np.ndarray, f_full: float, use_tau: bool, use_res: bool) -> np.ndarray:
+        if ld.size == 0:
+            return out_v
+        a0_f, ar_f, a1_f = float(out_v[0]), float(out_v[1]), float(out_v[2])
+        t2_f = float(out_v[3]) if use_tau else 0.0
+        if has_null:
+            w_pos_frac = float(np.sum(wn))
+            if w_pos_frac <= 0.0:
+                return out_v
+            u = wn / w_pos_frac
+            w_pos = w_tot * w_pos_frac
+            inv_lp = 1.0 / np.maximum(ld, 1e-30)
+            vr = rd * inv_lp
+            v2 = ld2 * inv_lp
+            mr = float(np.dot(u, vr))
+            dr = vr - mr
+            vr_var = float(np.dot(u, dr * dr))
+            er2 = float(np.dot(u, vr * vr))
+            orth_res = (vr_var / er2) if er2 > 1e-30 else 0.0
+            m2 = float(np.dot(u, v2))
+            d2 = v2 - m2
+            v2_var = float(np.dot(u, d2 * d2))
+            e22 = float(np.dot(u, v2 * v2))
+            orth_tau1 = (v2_var / e22) if e22 > 1e-30 else 0.0
+            if use_res:
+                c_a0, _ = _cap(a0_f)
+                if vr_var > 1e-30 and e22 > 1e-30:
+                    cov_r2 = float(np.dot(u, dr * d2))
+                    orth_tau1r = max(0.0, v2_var - (cov_r2 * cov_r2) / vr_var) / e22
+                else:
+                    orth_tau1r = 0.0
+                orth_tau = (1.0 - c_a0) * orth_tau1 + c_a0 * orth_tau1r
+            else:
+                orth_tau = orth_tau1
+            w_res = -math.expm1(-0.5 * w_pos * orth_res) if use_res else 0.0
+            w_tau = -math.expm1(-0.5 * w_pos * orth_tau) if use_tau else 0.0
+            if (not use_res or w_res >= 1.0) and (not use_tau or w_tau >= 1.0):
+                return out_v
+            th_0, _ = _solve_sub(True, True, False, False)
+            a0_0, a1_0 = th_0[0], th_0[2]
+            if not use_tau:
+                res_out = out_v.copy()
+                res_out[0] = (1.0 - w_res) * a0_0 + w_res * a0_f
+                res_out[1] = w_res * ar_f
+                res_out[2] = (1.0 - w_res) * a1_0 + w_res * a1_f
+                return res_out
+            if use_res and w_res > 0.0:
+                out1, _ = _fit_mode(False, True, warm=th_0)
+                a0_01 = (1.0 - w_res) * a0_0 + w_res * float(out1[0])
+                ar_01 = w_res * float(out1[1])
+                a1_01 = (1.0 - w_res) * a1_0 + w_res * float(out1[2])
+            else:
+                a0_01, ar_01, a1_01 = a0_0, 0.0, a1_0
+            if use_res:
+                th_t, _ = _solve_sub(True, True, False, True)
+                th_b = np.array([
+                    (1.0 - w_res) * th_t[0] + w_res * a0_f,
+                    w_res * ar_f,
+                    (1.0 - w_res) * th_t[2] + w_res * a1_f,
+                    (1.0 - w_res) * th_t[3] + w_res * t2_f,
+                ], dtype=np.float64)
+            else:
+                th_b = out_v
+            res_out = out_v.copy()
+            res_out[0] = (1.0 - w_tau) * a0_01 + w_tau * float(th_b[0])
+            res_out[1] = (1.0 - w_tau) * ar_01 + w_tau * float(th_b[1])
+            res_out[2] = (1.0 - w_tau) * a1_01 + w_tau * float(th_b[2])
+            res_out[3] = w_tau * float(th_b[3])
+            return res_out
+
+        if a0_f <= 0.0 and (not use_tau or a1_f <= 1.0):
+            return out_v
+        if a0_f > 0.0:
+            th1, f1 = _solve_sub(False, True, False, use_tau, warm=(0.0, 0.0, a1_f, t2_f + a0_f))
+            if use_tau:
+                th1b, f1b = _solve_sub(False, True, False, True, warm=(0.0, 0.0, a1_f + a0_f, t2_f))
+                if f1b < f1:
+                    th1, f1 = th1b, f1b
+            a1_1, t2_1 = th1[2], th1[3]
+            lr_a0 = max(0.0, w_tot * (f1 - f_full))
+            wa0 = -math.expm1(-0.5 * lr_a0)
+        else:
+            a1_1, t2_1, f1 = a1_f, t2_f, f_full
+            wa0 = 0.0
+        if use_tau and a1_1 > 1.0:
+            th0, f0 = _solve_sub(False, False, False, True, warm=(0.0, 0.0, 1.0, t2_1 + max(0.0, a1_1 - 1.0)))
+            lr_a1 = max(0.0, w_tot * (f0 - f1))
+            wa1 = -math.expm1(-0.5 * lr_a1)
+            a1_01 = (1.0 - wa1) * 1.0 + wa1 * a1_1
+            t2_01 = (1.0 - wa1) * th0[3] + wa1 * t2_1
+        else:
+            a1_01, t2_01 = a1_1, t2_1
+        res_out = out_v.copy()
+        res_out[0] = wa0 * a0_f
+        res_out[1] = wa0 * ar_f
+        res_out[2] = (1.0 - wa0) * a1_01 + wa0 * a1_f
+        if use_tau:
+            res_out[3] = (1.0 - wa0) * t2_01 + wa0 * t2_f
+        return res_out
+
+    if not allow_res:
+        out_v, fv = _fit_mode(allow_tau, False)
+        return _shrink(out_v, fv, allow_tau, False)
+    if not allow_tau:
+        out_v, fv = _fit_mode(False, True)
+        return _shrink(out_v, fv, False, True)
+    out_tau, f_tau = _fit_mode(True, True)
+    out_tau = _shrink(out_tau, f_tau, True, True)
+    if (not apply_tau_lr_shrink) or out_tau[3] <= 0.0:
+        return out_tau
+    _, f_notau = _fit_mode(False, True, warm=(float(out_tau[0]), 0.0, float(out_tau[2]), 0.0))
+    lr_stat = max(0.0, w_tot * (f_notau - f_tau))
+    out_tau[3] = sigmoid(lr_stat) * out_tau[3]
+    return out_tau
+
+
 def _prepare_operator_ld(
     R: Any,
     max_rank: int | None = None,
@@ -1265,52 +2012,210 @@ def _prepare_operator_ld(
             else:
                 lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_req, n_threads=n_threads)
         else:
-            # Adaptive data-driven rank selection capped by measured available RAM
-            # Block-Krylov holds ~8 n_cpl-vectors per column (W[3]+YW[3]+Q0+Y0 = 64*n_cpl bytes).
             avail_bytes = _available_memory_bytes()
             mem_budget = _SPARSE_MEM_SHARE * float(avail_bytes)
-            k_mem = max(64, int(mem_budget // max(1, 64 * n_cpl)))
-            k_cap = min(n_cpl, k_mem)
-            krylov_tol = 1e-8
 
-            def _eval_stop(ev_cur: np.ndarray, k_cur: int, ritz_cur: float) -> tuple[bool, bool, str]:
-                r_kept_c = int(ev_cur.size)
-                if r_kept_c >= n_cpl:
-                    return True, False, "full_rank"
-                if r_kept_c > 0:
-                    lam_pos_c = np.maximum(ev_cur, 0.0)
-                    lam_min_c = float(lam_pos_c[0])
-                    n_rem_c = n_cpl - r_kept_c
-                    tr_rem_c = max(0.0, float(n_cpl) - float(np.sum(lam_pos_c)))
-                    if lam_min_c <= 1e-4 or tr_rem_c <= 1e-10 * float(n_cpl):
-                        return True, False, "exact_rank"
-                    lam_tail_c = tr_rem_c / float(n_rem_c)
-                    if lam_min_c <= 1.05 * max(lam_tail_c, 1e-12):
-                        return True, False, "flat_tail"
-                if (
-                    r_kept_c >= 64
-                    and float(lam_pos_c[-1] - lam_min_c) > 1e-6 * max(1.0, float(lam_pos_c[-1]))
-                    and float(lam_pos_c[r_kept_c // 2]) <= 1.05 * max(lam_min_c, 1e-12)
-                ):
-                    return True, False, "flat_spectrum"
-                if k_cur >= k_cap:
-                    if k_cap < n_cpl:
-                        return True, True, "memory_cap"
-                    return True, False, "full_rank"
-                return False, False, ""
+            if is_sp:
+                # 1. Exact O(nnz) permutation-invariant connected-component decomposition
+                n_comp, comp_labels = connected_components(op_sub, directed=False, return_labels=True)
+                comp_sizes = np.bincount(comp_labels, minlength=n_comp)
+                # Compute per-component nnz for exact hardware complexity comparison
+                row_nnz = np.diff(op_sub.indptr)
+                comp_nnz = np.bincount(comp_labels, weights=row_nnz, minlength=n_comp)
 
-            k_cur = min(k_cap, 64)
-            if is_sp and n_cpl < _DENSE_MAX_P and (8 * n_cpl * n_cpl <= _SPARSE_DENSE_EIGH_MAX_BYTES):
-                lam_cpl, U_cpl_sub = eigh(op_sub.toarray(), check_finite=False)
-                ritz_res = 0.0
-                rank_mem_capped = False
-                rank_stop_reason = "full_rank"
-            else:
-                Q_w: np.ndarray | None = None
-                Y_w: np.ndarray | None = None
-                while True:
-                    if is_sp and n_cpl < _DENSE_MAX_P and (6 * (k_cur + 64) >= n_cpl) and (32 * n_cpl * n_cpl <= mem_budget):
+                def _comp_prefers_lanczos(nc: int, nnzc: float) -> bool:
+                    if 8 * nc * nc <= _SPARSE_DENSE_EIGH_MAX_BYTES:
+                        return False
+                    avg_d = nnzc / float(nc)
+                    dense_fits = (nc < _DENSE_MAX_P) and (32 * nc * nc <= mem_budget)
+                    # Golub-Meurant quadrature stopping scales smoothly to wide bands without an avg_d cliff
+                    if not dense_fits:
+                        return True
+                    # Exact hardware flop crossover: BLAS3 eigh (2 * n^3) vs local Lanczos CSR (~10 * n * 40 * min(nnz, 40 * d^2))
+                    c_dense = 2.0 * float(nc) * float(nc) * float(nc)
+                    c_lanc = 10.0 * float(nc) * 40.0 * min(nnzc, 40.0 * avg_d * avg_d)
+                    return c_lanc < c_dense
+
+                any_lanczos = any(
+                    _comp_prefers_lanczos(int(comp_sizes[c_i]), float(comp_nnz[c_i]))
+                    for c_i in range(n_comp)
+                )
+                all_dense_fit = all(
+                    (int(comp_sizes[c_i]) < _DENSE_MAX_P)
+                    and (32 * int(comp_sizes[c_i]) * int(comp_sizes[c_i]) <= mem_budget)
+                    for c_i in range(n_comp)
+                )
+                total_block_bytes = sum(16 * int(s) * int(s) for s in comp_sizes)
+
+                if any_lanczos:
+                    spec = _prepare_lanczos_ld(op_use, iso_mask, r2_diag_exact, n_threads=n_threads)
+                    if key is not None:
+                        _cache_put(key, spec)
+                    return spec
+
+                if all_dense_fit and total_block_bytes <= mem_budget:
+                    if n_comp == 1:
                         lam_cpl, U_cpl_sub = eigh(op_sub.toarray(), check_finite=False)
+                        ritz_res = 0.0
+                        rank_mem_capped = False
+                        rank_stop_reason = "full_rank"
+                    else:
+                        # Exact independent block-diagonal eigendecomposition (O(sum n_c^3), zero approximation)
+                        # Sort component indices deterministically; global eigenvalue sort guarantees full permutation invariance.
+                        order_by_comp = np.argsort(comp_labels, kind="mergesort")
+                        comp_offsets = np.concatenate(([0], np.cumsum(comp_sizes)))
+                        block_snps: list[np.ndarray] = []
+                        block_vals: list[np.ndarray] = []
+                        block_vecs: list[np.ndarray] = []
+                        for c_i in range(n_comp):
+                            sub_local = order_by_comp[int(comp_offsets[c_i]) : int(comp_offsets[c_i + 1])]
+                            sub_local = np.sort(sub_local)
+                            snp_global = cpl_idx[sub_local]
+                            R_blk = op_sub[sub_local, :][:, sub_local].toarray()
+                            vb, ub = eigh(R_blk, check_finite=False)
+                            ub = _canonicalize_signs(ub, inplace=True)
+                            block_snps.append(snp_global)
+                            block_vals.append(vb)
+                            block_vecs.append(ub)
+
+                        vals_all = np.concatenate(block_vals + ([np.ones(n_iso, dtype=np.float64)] if n_iso > 0 else []))
+                        is_iso_all = np.zeros(p, dtype=bool)
+                        if n_iso > 0:
+                            is_iso_all[n_cpl:] = True
+                        ord_e = np.argsort(vals_all, kind="mergesort")
+                        inv_ord = np.empty(p, dtype=np.int64)
+                        inv_ord[ord_e] = np.arange(p, dtype=np.int64)
+                        vals_sorted = vals_all[ord_e]
+                        is_iso_sorted = is_iso_all[ord_e]
+
+                        lam = np.maximum(vals_sorted, 0.0)
+                        lam_min_raw = float(vals_sorted[0])
+                        tol_pos = 1e-10 * max(1.0, float(lam[-1]))
+                        rank_pos = int(np.sum(lam > tol_pos))
+                        lam_meff = np.where(lam > tol_pos, lam, 0.0)
+                        lam_sum = float(np.sum(lam_meff))
+                        m_eff = float(np.clip((float(np.sum(np.sqrt(lam_meff))) ** 2) / lam_sum, 1.0, float(p))) if lam_sum > 0.0 else float(p)
+
+                        if p <= 2048:
+                            vecs_dense = np.zeros((p, p), dtype=np.float64)
+                            cur_off = 0
+                            for snp_g, ub in zip(block_snps, block_vecs):
+                                nm = int(snp_g.size)
+                                m_idx = inv_ord[cur_off : cur_off + nm]
+                                vecs_dense[np.ix_(snp_g, m_idx)] = ub
+                                cur_off += nm
+                            if n_iso > 0:
+                                iso_modes = inv_ord[n_cpl:]
+                                vecs_dense[iso_idx, iso_modes] = 1.0
+                            spec = SpectralLD(
+                                R=None,
+                                U=vecs_dense,
+                                U2=vecs_dense * vecs_dense,
+                                lam=lam,
+                                is_isolated=is_iso_sorted,
+                                lam_min_raw=lam_min_raw,
+                                m_eff=m_eff,
+                                rank_pos=max(1, rank_pos),
+                                p=p,
+                                n_null_implicit=0,
+                                lam_tail=0.0,
+                                u2_row_sum=np.ones(p, dtype=np.float64),
+                                r2_diag=r2_diag_exact,
+                                ritz_residual=0.0,
+                                rank_memory_capped=False,
+                                rank_stop_reason="full_rank",
+                                _ld_op=op_use,
+                            )
+                        else:
+                            blocks_list: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+                            cur_off = 0
+                            for snp_g, ub in zip(block_snps, block_vecs):
+                                nm = int(snp_g.size)
+                                m_idx = inv_ord[cur_off : cur_off + nm]
+                                blocks_list.append((snp_g, m_idx, ub, ub * ub))
+                                cur_off += nm
+                            iso_modes = inv_ord[n_cpl:] if n_iso > 0 else np.zeros(0, dtype=np.int64)
+                            spec = SpectralLD(
+                                R=None,
+                                U=np.zeros((p, 0), dtype=np.float64),
+                                U2=np.zeros((p, 0), dtype=np.float64),
+                                lam=lam,
+                                is_isolated=is_iso_sorted,
+                                lam_min_raw=lam_min_raw,
+                                m_eff=m_eff,
+                                rank_pos=max(1, rank_pos),
+                                p=p,
+                                n_null_implicit=0,
+                                lam_tail=0.0,
+                                u2_row_sum=np.ones(p, dtype=np.float64),
+                                r2_diag=r2_diag_exact,
+                                ritz_residual=0.0,
+                                rank_memory_capped=False,
+                                rank_stop_reason="full_rank",
+                                _ld_op=op_use,
+                                _blocks=tuple(blocks_list),
+                                _iso_snp_idx=iso_idx if n_iso > 0 else None,
+                                _iso_mode_idx=iso_modes if n_iso > 0 else None,
+                            )
+                        if key is not None:
+                            _cache_put(key, spec)
+                        return spec
+                else:
+                    # Hardware RAM-bounded positive-rank Krylov fallback for oversized dense-ish sparse matrices
+                    k_mem = max(64, int(mem_budget // max(1, 64 * n_cpl)))
+                    k_cap = min(n_cpl, k_mem)
+                    krylov_tol = 1e-8
+                    l_lo_est, l_hi_est = _lanczos_bounds(op_sub, n_cpl, steps=24)
+                    tol_null_k = max(1e-5 * max(1.0, l_hi_est), max(0.0, -l_lo_est))
+                    k_cur = min(k_cap, 64)
+                    Q_w = None
+                    Y_w = None
+                    while True:
+                        if k_cur >= n_cpl - 1:
+                            lam_cpl, U_cpl_sub, ritz_res = _subspace_eigh(op_sub, n_cpl, k_cur, oversample=0, n_threads=n_threads)
+                            rank_mem_capped = False
+                            rank_stop_reason = "full_rank"
+                            break
+                        lam_cpl, U_cpl_sub, ritz_res, Q_w, Y_w = _subspace_eigh(
+                            op_sub, n_cpl, k_cur, tol=krylov_tol, Q_warm=Q_w, Y_warm=Y_w, return_basis=True, n_threads=n_threads,
+                        )
+                        r_kept_c = int(lam_cpl.size)
+                        if r_kept_c >= n_cpl:
+                            rank_mem_capped = False
+                            rank_stop_reason = "full_rank"
+                            break
+                        if r_kept_c > 0 and float(lam_cpl[0]) <= tol_null_k:
+                            rank_mem_capped = False
+                            rank_stop_reason = "exact_rank"
+                            break
+                        if k_cur >= k_cap:
+                            rank_mem_capped = k_cap < n_cpl
+                            rank_stop_reason = "memory_cap" if rank_mem_capped else "full_rank"
+                            break
+                        k_cur = min(k_cap, k_cur * 2)
+            else:
+                # LinearOperator adaptive positive-rank Krylov (hardware RAM-capped, zero 1.05 heuristic cliff)
+                k_mem = max(64, int(mem_budget // max(1, 64 * n_cpl)))
+                k_cap = min(n_cpl, k_mem)
+                krylov_tol = 1e-8
+                l_lo_est, l_hi_est = _lanczos_bounds(op_sub, n_cpl, steps=24)
+                tol_null_k = max(1e-5 * max(1.0, l_hi_est), max(0.0, -l_lo_est))
+                k_cur = min(k_cap, 64)
+                Q_w = None
+                Y_w = None
+                lo_dense_fits = (n_cpl < _DENSE_MAX_P) and (32 * n_cpl * n_cpl <= mem_budget)
+                while True:
+                    if lo_dense_fits and k_cur >= max(64, n_cpl // 8):
+                        cols_lo: list[np.ndarray] = []
+                        bs_lo = 64
+                        for i0_lo in range(0, n_cpl, bs_lo):
+                            i1_lo = min(n_cpl, i0_lo + bs_lo)
+                            E_lo = np.zeros((n_cpl, i1_lo - i0_lo), dtype=np.float64)
+                            E_lo[np.arange(i0_lo, i1_lo), np.arange(i1_lo - i0_lo)] = 1.0
+                            cols_lo.append(np.asarray(op_sub.matmat(E_lo), dtype=np.float64))
+                        M_lo = np.hstack(cols_lo)
+                        M_lo = 0.5 * (M_lo + M_lo.T)
+                        lam_cpl, U_cpl_sub = eigh(M_lo, check_finite=False)
                         ritz_res = 0.0
                         rank_mem_capped = False
                         rank_stop_reason = "full_rank"
@@ -1323,12 +2228,34 @@ def _prepare_operator_ld(
                     lam_cpl, U_cpl_sub, ritz_res, Q_w, Y_w = _subspace_eigh(
                         op_sub, n_cpl, k_cur, tol=krylov_tol, Q_warm=Q_w, Y_warm=Y_w, return_basis=True, n_threads=n_threads,
                     )
-                    stop_now, mem_cap, stop_why = _eval_stop(lam_cpl, k_cur, ritz_res)
-                    if stop_now:
-                        rank_mem_capped = mem_cap
-                        rank_stop_reason = stop_why
+                    r_kept_c = int(lam_cpl.size)
+                    if r_kept_c >= n_cpl:
+                        rank_mem_capped = False
+                        rank_stop_reason = "full_rank"
                         break
-                    k_cur = min(k_cap, k_cur * 2)
+                    min_ev_raw = float(np.min(np.einsum("ij,ij->j", Q_w[:, -k_cur:], Y_w[:, -k_cur:])))
+                    if min_ev_raw <= tol_null_k:
+                        rank_mem_capped = False
+                        rank_stop_reason = "exact_rank"
+                        break
+                    if n_cpl >= _DENSE_MAX_P:
+                        k_max_lo = 512
+                        lam_cut_lo = float(lam_cpl[0]) if r_kept_c > 0 else min_ev_raw
+                        rank_lb_lo = float(r_kept_c) + max(0.0, float(n_cpl) - float(np.sum(lam_cpl))) / max(lam_cut_lo, 1e-12)
+                        if k_cur > k_max_lo or (lam_cut_lo > tol_null_k and rank_lb_lo > float(k_max_lo) + 1.0):
+                            raise ValueError(
+                                f"High-rank LinearOperator with p={n_cpl} (rank > {k_max_lo}) exceeds the dense "
+                                f"eigendecomposition limit (p >= {_DENSE_MAX_P}) without explicit max_rank. Pass a "
+                                f"scipy.sparse matrix for full-spectrum matrix-free Lanczos, FactoredLD(X) for low-rank panels, or max_rank."
+                            )
+                    if k_cur >= k_cap:
+                        rank_mem_capped = k_cap < n_cpl
+                        rank_stop_reason = "memory_cap" if rank_mem_capped else "full_rank"
+                        break
+                    if n_cpl >= _DENSE_MAX_P and k_cur == 512:
+                        k_cur = min(k_cap, 513)
+                    else:
+                        k_cur = min(k_cap, k_cur * 2)
 
     U_cpl_sub = _canonicalize_signs(U_cpl_sub)
     r_cpl = int(lam_cpl.size)
@@ -1414,14 +2341,14 @@ def prepare_spectral_ld(
     max_rank: int | None = None,
     n_threads: int | None = None,
 ) -> SpectralLD:
-    """Return cached exact (dense/FactoredLD) or truncated rank-k (sparse/LinearOperator) eigendecomposition.
+    """Return cached spectral representation for dense, FactoredLD, sparse, or LinearOperator LD.
 
-    Unlike dense arrays and ``FactoredLD(X)`` (which compute the exact positive spectrum),
-    ``scipy.sparse`` and ``LinearOperator`` inputs adaptively grow the leading rank
-    (up to ``max_rank`` if given, or 25% of measured available RAM) until the
-    remaining spectrum is negligible or flat, pooling the remaining ``p - k`` eigenvalues into a single
-    trace-preserving mean ``lam_tail``. Pass a precomputed ``SpectralLD`` with a larger
-    ``max_rank`` directly to ``finemap()`` or ``coloc()`` when higher rank is needed.
+    Dense arrays and ``FactoredLD(X)`` compute exact positive eigendecompositions. Without ``max_rank``,
+    ``scipy.sparse`` matrices decompose by connected components into exact dense blocks or full-spectrum
+    matrix-free Lanczos quadrature (no rank truncation). ``LinearOperator`` inputs use chunked ``matmat``
+    + exact ``eigh`` below ``p=32,768`` or adaptive subspace ``eigh`` (up to rank 512 at ``p>=32,768``).
+    Pass explicit ``max_rank`` to request a truncated rank-k subspace with pooled ``lam_tail``
+    directly to ``finemap()`` or ``coloc()`` when a bounded rank is desired.
     """
     if isinstance(R, SpectralLD):
         return R

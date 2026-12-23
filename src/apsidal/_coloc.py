@@ -13,6 +13,7 @@ from ._finemap import (
     _clean_z_bayesian,
     _ser_step,
     _solve_single_locus,
+    _solve_single_locus_lanczos,
 )
 from ._spectral import (
     SpectralLD,
@@ -76,6 +77,163 @@ def _default_locus_priors(
     return {"p0": p0 / tot, "p1": p1 / tot, "p2": p2 / tot, "p3": p3 / tot, "p4": p4 / tot}
 
 
+def _estimate_rho_overlap_lanczos(
+    z1: np.ndarray,
+    z2: np.ndarray,
+    spec: SpectralLD,
+    fit1: FineMapResult,
+    fit2: FineMapResult,
+) -> float:
+    """Matrix-free Lanczos operator counterpart of _estimate_rho_overlap for large sparse LD."""
+    lz = spec._lanczos
+    assert lz is not None
+    dos_lam: np.ndarray = lz["dos_lam"]
+    dos_w: np.ndarray = lz["dos_w"]
+    n_iso = int(lz["n_iso"])
+    has_iso = n_iso > 0
+    if dos_lam.size == 0 and not has_iso:
+        return 0.0
+    lam_max = max(1.0, float(np.max(dos_lam)) if dos_lam.size > 0 else 1.0)
+    tol_pos = 1e-6 * lam_max
+    m_pos = float(np.sum(dos_w[dos_lam > tol_pos])) + float(n_iso)
+    if m_pos <= 3.0:
+        return 0.0
+
+    r1 = z1 - spec.rmatvec(fit1.beta_mean)
+    r2 = z2 - spec.rmatvec(fit2.beta_mean)
+    s2_1, s_1 = max(1e-12, fit1.sigma2), fit1.s_mismatch
+    s2_2, s_2 = max(1e-12, fit2.sigma2), fit2.s_mismatch
+    ar_1 = float(fit1.diagnostics.get("a_res", 0.0)) if getattr(fit1, "diagnostics", None) else 0.0
+    ar_2 = float(fit2.diagnostics.get("a_res", 0.0)) if getattr(fit2, "diagnostics", None) else 0.0
+    lo_p = math.log(1.0 + max(1.0, spec.m_eff))
+    lp_unif = np.full(z1.shape[0], -math.log(z1.shape[0]), dtype=np.float64)
+    step_cap = max(1, int(math.ceil(spec.m_eff)))
+
+    def _inv_sqrt_pos(l: np.ndarray) -> np.ndarray:
+        return np.where(l > tol_pos, 1.0 / np.sqrt(np.maximum(l, tol_pos)), 0.0)
+
+    def _inv_pos(l: np.ndarray) -> np.ndarray:
+        return np.where(l > tol_pos, 1.0 / np.maximum(l, tol_pos), 0.0)
+
+    def _pos_proj(l: np.ndarray) -> np.ndarray:
+        return (l > tol_pos).astype(np.float64)
+
+    h_pos = spec.lanczos_diag(_pos_proj)
+    hp_m = h_pos > 1e-30 * max(1.0, float(np.max(h_pos)))
+
+    def _signal_energy_lz(r_v: np.ndarray, fit: FineMapResult, s2_v: float, s_v: float, ar_v: float) -> float:
+        if fit.alpha.shape[0] > 0:
+            qa_f = np.array([sigmoid(float(lm) - lo_p) for lm in fit.lbf], dtype=np.float64)[:, None]
+            e_fit = float(np.sum(qa_f * fit.alpha * fit.mu2)) / s2_v
+        else:
+            e_fit = 0.0
+        r_proj = spec.lanczos_apply(r_v, _pos_proj)
+        e_mahal = float(np.dot(r_proj, spec.lanczos_apply(r_proj, _inv_pos)))
+        if not math.isfinite(e_mahal) or e_mahal <= 0.0:
+            return e_fit
+        snp_med = float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN
+        if np.any(hp_m):
+            y_mahal = spec.lanczos_apply(r_proj, _inv_sqrt_pos)[hp_m]
+            spec_med = float(np.median((y_mahal * y_mahal) / h_pos[hp_m])) / _CHI2_1_MEDIAN
+        else:
+            spec_med = snp_med
+        s2_p = max(1e-12, min(snp_med, spec_med), max(0.0, s2_v - ar_v) * max(0.0, 1.0 - s_v))
+        a_p = np.full(r_v.shape[0], 1.0 / s2_p, dtype=np.float64)
+        e_add = 0.0
+        r_cur = r_v
+        for st in range(step_cap):
+            al_p, mu_p, mu2_p, _, lm_p, v_p = _ser_step(a_p, r_cur * a_p, lp_unif, use_native=False)
+            if v_p <= 0.0 or not math.isfinite(lm_p) or (st > 0 and lm_p <= lo_p):
+                break
+            qa = sigmoid(lm_p - lo_p)
+            r_next = r_proj - spec.lanczos_apply(spec.rmatvec(qa * al_p * mu_p), _pos_proj)
+            e_next = float(np.dot(r_next, spec.lanczos_apply(r_next, _inv_pos)))
+            if not math.isfinite(e_next) or e_next >= e_mahal * (1.0 - 1e-12):
+                break
+            e_add += qa * float(np.sum(al_p * mu2_p)) / s2_p
+            if lm_p <= lo_p:
+                break
+            r_proj = r_next
+            e_mahal = e_next
+            r_cur = r_proj
+        return e_fit + e_add
+
+    eb1 = _signal_energy_lz(r1, fit1, s2_1, s_1, ar_1)
+    eb2 = _signal_energy_lz(r2, fit2, s2_2, s_2, ar_2)
+
+    def _d1(l: np.ndarray) -> np.ndarray:
+        return spectral_variance(np.maximum(l, 0.0), s2_1, s_1, fit1.tau2_inf, a_res=ar_1)
+
+    def _d2(l: np.ndarray) -> np.ndarray:
+        return spectral_variance(np.maximum(l, 0.0), s2_2, s_2, fit2.tau2_inf, a_res=ar_2)
+
+    def _f1(l: np.ndarray) -> np.ndarray:
+        return np.clip((s2_1 * (1.0 - s_1) * np.maximum(l, 0.0)) / np.maximum(_d1(l), 1e-12), 0.0, 1.0)
+
+    def _f2(l: np.ndarray) -> np.ndarray:
+        return np.clip((s2_2 * (1.0 - s_2) * np.maximum(l, 0.0)) / np.maximum(_d2(l), 1e-12), 0.0, 1.0)
+
+    def _w_fn(l: np.ndarray) -> np.ndarray:
+        wm1 = np.clip(1.0 - _f1(l), 0.0, 1.0)
+        wm2 = np.clip(1.0 - _f2(l), 0.0, 1.0)
+        return np.where(l > tol_pos, (1.0 / (1.0 + wm1 * eb1)) * (1.0 / (1.0 + wm2 * eb2)), 0.0)
+
+    w_dos = _w_fn(dos_lam)
+    one_a = np.array([1.0], dtype=np.float64)
+    w_iso = float(_w_fn(one_a)[0]) if has_iso else 0.0
+    sw = float(np.dot(dos_w, w_dos)) + float(n_iso) * w_iso
+    if not math.isfinite(sw) or sw <= 3.0:
+        return 0.0
+
+    h_w = spec.lanczos_diag(_w_fn)
+    hp_w = h_w > 1e-30 * max(1.0, float(np.max(h_w)))
+    if not np.any(hp_w):
+        return 0.0
+    inv_sh = 1.0 / np.sqrt(h_w[hp_w])
+
+    def _op1(l: np.ndarray) -> np.ndarray:
+        return np.sqrt(np.maximum(_w_fn(l), 0.0) / np.maximum(_d1(l), 1e-12))
+
+    def _op2(l: np.ndarray) -> np.ndarray:
+        return np.sqrt(np.maximum(_w_fn(l), 0.0) / np.maximum(_d2(l), 1e-12))
+
+    y1 = spec.lanczos_apply(r1, _op1)[hp_w] * inv_sh
+    y2 = spec.lanczos_apply(r2, _op2)[hp_w] * inv_sh
+    if float(np.std(y1)) < 1e-12 or float(np.std(y2)) < 1e-12:
+        return 0.0
+    wn_p = h_w[hp_w] / float(np.sum(h_w[hp_w]))
+    c11 = y1 * y1
+    c22 = y2 * y2
+    c12 = y1 * y2
+    v1, v2, v12 = 1.0, 1.0, 0.0
+    for _ in range(40):
+        det = max(1e-24, v1 * v2 - v12 * v12)
+        mk = np.maximum((v2 * c11 - 2.0 * v12 * c12 + v1 * c22) / det, 0.0)
+        wt = wn_p * (5.0 / (3.0 + mk))
+        swt = float(np.sum(wt))
+        if swt <= 1e-24:
+            break
+        wt /= swt
+        nv1 = max(1e-12, float(np.dot(wt, c11)))
+        nv2 = max(1e-12, float(np.dot(wt, c22)))
+        nv12 = float(np.dot(wt, c12))
+        if max(abs(nv1 - v1) / max(1.0, v1), abs(nv2 - v2) / max(1.0, v2), abs(nv12 - v12) / math.sqrt(nv1 * nv2)) < 1e-13:
+            v1, v2, v12 = nv1, nv2, nv12
+            break
+        v1, v2, v12 = nv1, nv2, nv12
+    rho_raw = float(np.clip(v12 / math.sqrt(max(1e-24, v1 * v2)), -0.95, 0.95))
+    df = sw - 3.0
+    zf = math.atanh(rho_raw)
+    js = max(0.0, 1.0 - 1.0 / max(df * zf * zf, 1e-12))
+    rho_js = math.tanh(zf * js)
+    f1_bar = max(1e-12, (float(np.dot(dos_w * w_dos, _f1(dos_lam))) + float(n_iso) * w_iso * float(_f1(one_a)[0])) / sw)
+    f2_bar = max(1e-12, (float(np.dot(dos_w * w_dos, _f2(dos_lam))) + float(n_iso) * w_iso * float(_f2(one_a)[0])) / sw)
+    r1_m = (1.0 - f1_bar) / f1_bar
+    r2_m = (1.0 - f2_bar) / f2_bar
+    fid = 1.0 / math.sqrt((1.0 + r1_m * eb1) * (1.0 + r2_m * eb2))
+    return float(np.clip(rho_js * fid, -0.95, 0.95))
+
+
 def _estimate_rho_overlap(
     z1: np.ndarray,
     z2: np.ndarray,
@@ -94,6 +252,8 @@ def _estimate_rho_overlap(
     with smooth mode weights 1 / (1 + wm_{tk} * eb_t) and conservative global attenuation
     1 / sqrt((1 + mean(wm_1) * eb_1) * (1 + mean(wm_2) * eb_2)) (no hard regime exit).
     """
+    if spec.is_lanczos:
+        return _estimate_rho_overlap_lanczos(z1, z2, spec, fit1, fit2)
     U, lam = spec.U, spec.lam
     if lam.size == 0:
         return 0.0
@@ -111,8 +271,8 @@ def _estimate_rho_overlap(
     d1 = spectral_variance(lam, s2_1, s_1, fit1.tau2_inf, a_res=ar_1)
     d2 = spectral_variance(lam, s2_2, s_2, fit2.tau2_inf, a_res=ar_2)
 
-    u1 = (U.T @ r1)[pos] / np.sqrt(d1[pos])
-    u2 = (U.T @ r2)[pos] / np.sqrt(d2[pos])
+    u1 = spec.ut_matvec(r1)[pos] / np.sqrt(d1[pos])
+    u2 = spec.ut_matvec(r2)[pos] / np.sqrt(d2[pos])
     if float(np.std(u1)) < 1e-12 or float(np.std(u2)) < 1e-12:
         return 0.0
 
@@ -136,20 +296,19 @@ def _estimate_rho_overlap(
             e_fit = 0.0
         # Project residual onto range(R_psd) and require strict Mahalanobis Lyapunov decrease
         # so indefinite LD matrices cannot diverge exponentially and ker(R) mismatch cannot spin.
-        Up = spec.U[:, pos]
         lp_pos = lam[pos]
-        u_cur = Up.T @ r_v
+        u_cur = spec.ut_matvec(r_v)[pos]
         e_mahal = float(np.sum((u_cur * u_cur) / lp_pos))
         if not math.isfinite(e_mahal) or e_mahal <= 0.0:
             return e_fit
         snp_med = float(np.median(r_v * r_v)) / _CHI2_1_MEDIAN
         pos_f = pos.astype(np.float64)
-        h_pos = spec.U2 @ pos_f
+        h_pos = spec.u2_matvec(pos_f)
         hp_m = h_pos > 1e-30 * max(1.0, float(np.max(h_pos)))
         if np.any(hp_m):
             v_mahal = np.zeros(lam.size, dtype=np.float64)
             v_mahal[pos] = u_cur / np.sqrt(lp_pos)
-            y_mahal = (U @ v_mahal)[hp_m]
+            y_mahal = spec.u_matvec(v_mahal)[hp_m]
             spec_med = float(np.median((y_mahal * y_mahal) / h_pos[hp_m])) / _CHI2_1_MEDIAN
         else:
             spec_med = snp_med
@@ -162,7 +321,7 @@ def _estimate_rho_overlap(
             if v_p <= 0.0 or not math.isfinite(lm_p) or (st > 0 and lm_p <= lo_p):
                 break
             qa = sigmoid(lm_p - lo_p)
-            u_next = u_cur - lp_pos * (Up.T @ (qa * al_p * mu_p))
+            u_next = u_cur - lp_pos * spec.ut_matvec(qa * al_p * mu_p)[pos]
             e_next = float(np.sum((u_next * u_next) / lp_pos))
             if not math.isfinite(e_next) or e_next >= e_mahal * (1.0 - 1e-12):
                 break
@@ -171,7 +330,9 @@ def _estimate_rho_overlap(
                 break
             u_cur = u_next
             e_mahal = e_next
-            r_cur = Up @ u_cur
+            v_rc = np.zeros(lam.size, dtype=np.float64)
+            v_rc[pos] = u_cur
+            r_cur = spec.u_matvec(v_rc)
         return e_fit + e_add
 
     eb1 = _signal_energy(r1, fit1, s2_1, s_1, ar_1)
@@ -195,7 +356,7 @@ def _estimate_rho_overlap(
     sw_k = np.sqrt(w_pos)
     w_full = np.zeros(lam.size, dtype=np.float64)
     w_full[pos] = w_pos
-    h_w = spec.U2 @ w_full
+    h_w = spec.u2_matvec(w_full)
     hp_w = h_w > 1e-30 * max(1.0, float(np.max(h_w)))
     if not np.any(hp_w):
         return 0.0
@@ -204,8 +365,8 @@ def _estimate_rho_overlap(
     v2_full = np.zeros(lam.size, dtype=np.float64)
     v1_full[pos] = sw_k * u1
     v2_full[pos] = sw_k * u2
-    y1 = (U @ v1_full)[hp_w] * inv_sh
-    y2 = (U @ v2_full)[hp_w] * inv_sh
+    y1 = spec.u_matvec(v1_full)[hp_w] * inv_sh
+    y2 = spec.u_matvec(v2_full)[hp_w] * inv_sh
     wn_p = h_w[hp_w] / float(np.sum(h_w[hp_w]))
     c11 = y1 * y1
     c22 = y2 * y2
@@ -429,16 +590,24 @@ def _clean_for_coloc(
     spec: SpectralLD,
     use_native: bool,
     n_threads: int,
-    clean_init: tuple[np.ndarray, float, float] | None = None,
+    clean_init: Any = None,
 ) -> np.ndarray:
     """Return Bayesian flip- and outlier-repaired z for marginal coloc."""
     if z.shape[0] <= 1 or not np.any(z):
         return z
+    if spec.is_lanczos:
+        p = z.shape[0]
+        lp = np.full(p, -math.log(p), dtype=np.float64)
+        pw = np.full(p, 1.0 / float(p), dtype=np.float64)
+        return _solve_single_locus_lanczos(
+            spec, z, lp, pw, 0.95, None, use_native, use_native, n_threads,
+            _clean_only=True, _local_mismatch_scale=True,
+        )
     if clean_init is not None:
         uz, s2_0, sr_0 = clean_init
         pre: tuple[float, float] | None = (s2_0, sr_0)
     else:
-        uz = spec.U.T @ z
+        uz = spec.ut_matvec(z)
         pre = None
     z_eff, _, _, _, _, _ = _clean_z_bayesian(
         spec,
@@ -780,9 +949,15 @@ def coloc_batch(
             z2_c = _clean_for_coloc(z2_a, spec_t2, use_nat, nt, clean_init=init2)
         prepared.append((z1_a, z2_a, spec1, spec2, f1, f2, rho_ov, z1_c, z2_c))
         if f1.alpha.shape[0] > 0:
-            active_v1.extend(float(np.sum(f1.alpha[l] * f1.mu2[l])) for l in range(f1.alpha.shape[0]))
+            for l in range(f1.alpha.shape[0]):
+                v1_l = float(np.sum(f1.alpha[l] * f1.mu2[l]))
+                if v1_l > 0.0 and math.isfinite(v1_l):
+                    active_v1.append(v1_l)
         if f2.alpha.shape[0] > 0:
-            active_v2.extend(float(np.sum(f2.alpha[l] * f2.mu2[l])) for l in range(f2.alpha.shape[0]))
+            for l in range(f2.alpha.shape[0]):
+                v2_l = float(np.sum(f2.alpha[l] * f2.mu2[l]))
+                if v2_l > 0.0 and math.isfinite(v2_l):
+                    active_v2.append(v2_l)
 
     v_alt1 = math.exp((math.log(64.0) + len(active_v1) * math.log(max(1e-12, float(np.median(active_v1))))) / (1.0 + len(active_v1))) if active_v1 else 64.0
     v_alt2 = math.exp((math.log(64.0) + len(active_v2) * math.log(max(1e-12, float(np.median(active_v2))))) / (1.0 + len(active_v2))) if active_v2 else 64.0

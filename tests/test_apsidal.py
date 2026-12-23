@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.9.0"
+    assert apsidal.__version__ == "0.10.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -2806,3 +2806,587 @@ def test_v090_branchfree_tau2_zero_continuity():
     assert saw_zero_t2 and saw_pos_t2
     assert max_step < 1e-3, f"discontinuity across tau2=0: max_step={max_step}"
     assert max_cpp_py < 1e-11, f"cpp vs py mismatch: {max_cpp_py}"
+
+def test_v010_sparse_connected_components_and_lanczos_no_cliff():
+    """Layer 1 connected-component decomposition & Layer 2 Lanczos eliminate the p=2828->2829 sparse cliff."""
+    from scipy import sparse
+    from apsidal import _spectral
+
+    # 1. Layer 1: multi-block sparse LD uses exact connected-component decomposition with exact dense parity
+    blocks = []
+    for k in range(4):
+        idx_b = np.arange(80)
+        rho_b = 0.75 + 0.03 * k
+        blocks.append(rho_b ** np.abs(idx_b[:, None] - idx_b[None, :]))
+    R_blk_sp = sparse.block_diag([sparse.coo_matrix(b) for b in blocks], format="csr")
+    R_blk_dn = R_blk_sp.toarray()
+    p_blk = R_blk_dn.shape[0]
+    z_blk = np.zeros(p_blk, dtype=np.float64)
+    z_blk += 9.0 * R_blk_dn[:, 20] + 8.0 * R_blk_dn[:, 195]
+    _spectral.clear_ld_cache()
+    r_blk_sp = apsidal.finemap(z_blk, R_blk_sp, n_threads=1)
+    _spectral.clear_ld_cache()
+    r_blk_dn = apsidal.finemap(z_blk, R_blk_dn, n_threads=1)
+    assert float(np.max(np.abs(r_blk_sp.pip - r_blk_dn.pip))) < 1e-10
+    assert len(r_blk_sp.credible_sets) == len(r_blk_dn.credible_sets) == 2
+
+    # 2. Layer 2: banded sparse LD across p=2828 -> 2829 (64 MB dense crossover) has no cliff & preserves flip repair
+    def make_banded_csr(p_sz: int, bw: int = 5, rho: float = 0.75) -> sparse.csr_matrix:
+        diags = [np.ones(p_sz, dtype=np.float64)]
+        offs = [0]
+        for d in range(1, bw + 1):
+            v = np.full(p_sz - d, rho ** d, dtype=np.float64)
+            diags.extend([v, v])
+            offs.extend([d, -d])
+        return sparse.diags(diags, offs, shape=(p_sz, p_sz), format="csr")
+
+    R2828 = make_banded_csr(2828, bw=5, rho=0.75)
+    R2829 = make_banded_csr(2829, bw=5, rho=0.75)
+    # Two causal signals + 1 allele-flip outlier (live v0.9.0 collapses flip repair & emits false CS at p=2829)
+    z2829 = np.zeros(2829, dtype=np.float64)
+    z2829 += 10.0 * R2829[:, 600].toarray().ravel()
+    z2829 += 8.5 * R2829[:, 2100].toarray().ravel()
+    z2829[1400] = -8.0
+    z2828 = z2829[:2828].copy()
+
+    _spectral.clear_ld_cache()
+    r2828 = apsidal.finemap(z2828, R2828, n_threads=1)
+    _spectral.clear_ld_cache()
+    r2829_1t = apsidal.finemap(z2829, R2829, n_threads=1)
+    _spectral.clear_ld_cache()
+    r2829_4t = apsidal.finemap(z2829, R2829, n_threads=4)
+
+    jump = float(np.max(np.abs(r2828.pip - r2829_1t.pip[:2828])))
+    assert jump < 0.01, f"p=2828->2829 sparse cliff detected: max|dPIP|={jump:.4f}"
+    assert len(r2828.credible_sets) == len(r2829_1t.credible_sets) == 2
+    assert r2829_1t.pip[1400] < 0.05, f"allele flip at 1400 leaked into PIP={r2829_1t.pip[1400]:.4f}"
+    assert float(np.max(np.abs(r2829_1t.pip - r2829_4t.pip))) == 0.0
+
+
+def test_v010_post_c0_om_invariance():
+    """post_c0 Matern-3/2 pooling restores exact O(m) equicorrelation invariance and C^1 eps continuity."""
+    from apsidal import _spectral
+
+    n = 66
+    p_rev = np.arange(n - 1, -1, -1)
+    p_cyc = np.concatenate([np.roll(np.arange(64), 17), np.array([64, 65])])
+    s_3rd = np.ones(n, dtype=np.float64)
+    s_3rd[::3] = -1.0
+    s_alt = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    p_oe = np.concatenate([np.arange(0, n, 2), np.arange(1, n, 2)])
+    views = [
+        ("rev", p_rev, np.ones(n, dtype=np.float64)),
+        ("cyc64", p_cyc, np.ones(n, dtype=np.float64)),
+        ("rev_s3", p_rev, s_3rd),
+        ("alt_s", np.arange(n), s_alt),
+        ("odd_even", p_oe, np.ones(n, dtype=np.float64)),
+    ]
+
+    idx64 = np.arange(64, dtype=np.float64)
+    pert64 = np.cos(0.3 * (idx64[:, None] - idx64[None, :]))
+    np.fill_diagonal(pert64, 0.0)
+
+    for t in (15.0 / 16.0, 1.0):
+        R = np.eye(n, dtype=np.float64)
+        R[:64, :64] = 0.25 + 0.75 * np.eye(64)
+        R[-1, -2] = R[-2, -1] = t
+        z = np.zeros(n, dtype=np.float64)
+        z[:64] = R[:64, 0] * 10.0 + R[:64, 1] * 7.0
+        z[64] = 2.0
+        z[65] = -2.0
+
+        _spectral.clear_ld_cache()
+        r0 = apsidal.finemap(z, R, n_threads=1)
+        assert r0.s_mismatch > 0.0 and r0.alpha.shape[0] >= 2
+
+        for vname, perm, sgn in views:
+            zp = z[perm] * sgn
+            Rp = R[np.ix_(perm, perm)] * np.outer(sgn, sgn)
+            _spectral.clear_ld_cache()
+            rp = apsidal.finemap(zp, Rp, n_threads=1)
+            inv = np.argsort(perm)
+            dpip = float(np.max(np.abs(r0.pip - rp.pip[inv])))
+            assert dpip < 1e-10, f"t={t} view={vname} O(m) flip: max|dPIP|={dpip:.3e}"
+            assert len(r0.credible_sets) == len(rp.credible_sets)
+
+        # Smooth continuity across eps in [0, 1e-2]
+        eps_grid = (0.0, 1e-10, 1e-8, 1e-6, 1e-4, 1e-3, 1e-2)
+        pips_e = []
+        for eps in eps_grid:
+            Re = R.copy()
+            Re[:64, :64] = R[:64, :64] + eps * pert64
+            np.fill_diagonal(Re, 1.0)
+            _spectral.clear_ld_cache()
+            pips_e.append(apsidal.finemap(z, Re, n_threads=1).pip)
+        assert float(np.max(np.abs(pips_e[1] - pips_e[0]))) < 1e-6
+        assert float(np.max(np.abs(pips_e[2] - pips_e[1]))) < 1e-5
+        assert float(np.max(np.abs(pips_e[3] - pips_e[2]))) < 1e-3
+
+
+def test_v010_purity_boundary_permutation():
+    """Exact upper-triangle fsum purity gate has zero reversal flips at the 0.5 boundary in single & multi-ancestry."""
+    from apsidal import _finemap, _multi
+
+    rng = np.random.default_rng(10023)
+    m = 18
+    sub_R = np.full((m, m), 0.5, dtype=np.float64)
+    np.fill_diagonal(sub_R, 1.0)
+    masks = [np.ones(m, dtype=bool), np.ones(m, dtype=bool)]
+
+    for _ in range(50):
+        w_raw = rng.uniform(0.01, 1.0, size=m)
+        alpha = w_raw / np.sum(w_raw)
+        cs1 = _finemap._extract_credible_sets(sub_R, [alpha], [10.0], [1.0], [0.99], 0.999, 1.0)
+        cs1_rev = _finemap._extract_credible_sets(sub_R[::-1, ::-1], [alpha[::-1]], [10.0], [1.0], [0.99], 0.999, 1.0)
+        assert len(cs1) == len(cs1_rev) == 1
+
+        csm = _multi._extract_mv_cs([sub_R, sub_R], masks, [alpha], [10.0], [1.0], [0.99], 0.999, 1.0)
+        csm_rev = _multi._extract_mv_cs([sub_R[::-1, ::-1], sub_R[::-1, ::-1]], masks, [alpha[::-1]], [10.0], [1.0], [0.99], 0.999, 1.0)
+        assert len(csm) == len(csm_rev) == 1
+
+    # Preserve 1-SNP purity == 1.0 (kept) and uncorrelated purity == 0.0 (dropped)
+    eye5 = np.eye(5, dtype=np.float64)
+    a1 = np.array([1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    au = np.full(5, 0.2, dtype=np.float64)
+    assert len(_finemap._extract_credible_sets(eye5, [a1], [10.0], [1.0], [0.99], 0.95, 1.0)) == 1
+    assert len(_finemap._extract_credible_sets(eye5, [au], [10.0], [1.0], [0.99], 0.95, 1.0)) == 0
+    m5 = [np.ones(5, dtype=bool), np.ones(5, dtype=bool)]
+    assert len(_multi._extract_mv_cs([eye5, eye5], m5, [a1], [10.0], [1.0], [0.99], 0.95, 1.0)) == 1
+    assert len(_multi._extract_mv_cs([eye5, eye5], m5, [au], [10.0], [1.0], [0.99], 0.95, 1.0)) == 0
+
+
+def test_v010_zero_variance_component_zero_pip_and_coloc_eb():
+    """Dead vl_n <= 0 rows after post_c0 are deleted before ELBO/PIP, and coloc_batch EB filters v > 0."""
+    from dataclasses import replace
+
+    p = 64
+    R = np.eye(p, dtype=np.float64)
+    R[:60, :60] = 0.92 ** np.abs(np.arange(60)[:, None] - np.arange(60)[None, :])
+    R[60, 61] = R[61, 60] = 1.0
+    R[62, 63] = R[63, 62] = 1.0
+
+    # On v0.9.0 this leaves 2 dead rows (mu2 == 0) after post_c0, leaking nonzero PIP & collapsing coloc_batch v_alt
+    z = R[:, 30] * 20.0 + R[:, 5] * 7.5 + R[:, 54] * 7.5
+    z[60] = 2.5
+    z[61] = -2.5
+    z[62] = 2.5
+    z[63] = -2.5
+
+    r = apsidal.finemap(z, R, n_threads=1)
+    assert r.alpha.shape[0] > 0
+    row_v = np.sum(r.alpha * r.mu2, axis=1)
+    assert bool(np.all(row_v > 0.0)), f"dead zero-variance component survived post_c0: {row_v}"
+    assert float(np.min(r.pip)) < 1e-6, f"dead component leaked baseline PIP: min_pip={float(np.min(r.pip))}"
+    assert np.isfinite(r.elbo)
+
+    # coloc_batch with dead-slot loci + blank z=0 query pair must keep blank PP.H4 < 0.05
+    batch = [{"z1": z, "z2": z, "R": R} for _ in range(10)] + [{"z1": np.zeros(p), "z2": np.zeros(p), "R": R}]
+    cb = apsidal.coloc_batch(batch, n_threads=1)
+    blank = cb["results"][-1]
+    assert blank.pp_h4 < 0.05, f"blank z=0 query pair inflated to PP.H4={blank.pp_h4:.4f}"
+    assert blank.pp_h0 > 0.85
+
+    # Defense-in-depth in _coloc.py: precomputed FineMapResult containing explicit zero-variance rows
+    dead_fit = replace(
+        r,
+        alpha=np.full((3, p), 1.0 / p, dtype=np.float64),
+        mu=np.zeros((3, p), dtype=np.float64),
+        mu2=np.zeros((3, p), dtype=np.float64),
+        lbf=np.zeros(3, dtype=np.float64),
+        lbf_variable=np.zeros((3, p), dtype=np.float64),
+        pip=np.zeros(p, dtype=np.float64),
+    )
+    cb_def = apsidal.coloc_batch(
+        [{"z1": np.zeros(p), "z2": np.zeros(p), "R": R, "fit1": dead_fit, "fit2": dead_fit} for _ in range(4)]
+        + [{"z1": np.zeros(p), "z2": np.zeros(p), "R": R}],
+        n_threads=1,
+    )
+    assert cb_def["results"][-1].pp_h4 < 0.05
+    assert cb_def["diagnostics"]["v_alt1"] == 64.0
+
+
+
+def test_v010_r2_lanczos_post_c0_mismatch_parity():
+    # Local-BFS per-mode post_c0 in Lanczos matches dense eigh under mismatched multi-signal LD.
+    import scipy.sparse as sp
+    from apsidal._spectral import clear_ld_cache, prepare_spectral_ld
+
+    def _hap(p: int, seed: int, bw: int, nr: int) -> np.ndarray:
+        g = np.random.default_rng(seed)
+        r = np.where(g.random(p) < 0.12, g.uniform(0.0, 0.3, p), g.uniform(0.75, 0.995, p))
+        X = np.empty((nr, p))
+        X[:, 0] = g.normal(size=nr)
+        for j in range(1, p):
+            X[:, j] = r[j] * X[:, j - 1] + np.sqrt(1.0 - r[j] ** 2) * g.normal(size=nr)
+        f = g.uniform(0.05, 0.5, p)
+        H = (X > np.array([np.quantile(X[:, j], 1.0 - f[j]) for j in range(p)])).astype(float)
+        H = (H - H.mean(0)) / H.std(0)
+        R = H.T @ H / nr
+        idx = np.arange(p)
+        R *= np.clip(1.0 - np.abs(idx[:, None] - idx[None, :]) / (bw + 1.0), 0.0, 1.0)
+        np.fill_diagonal(R, 1.0)
+        return R
+
+    p = 2829
+    Rt = _hap(p, 2, 12, 4000)
+    Rr = _hap(p, 2, 12, 300)
+    g = np.random.default_rng(11)
+    b = np.zeros(p)
+    b[g.choice(p, 6, replace=False)] = g.uniform(15.0, 35.0, 6) * g.choice([-1.0, 1.0], 6)
+    ev, U = np.linalg.eigh(Rt)
+    z = Rt @ b + U @ (np.sqrt(np.maximum(ev, 0.0)) * g.normal(size=p))
+    R_csr = sp.csr_matrix(Rr)
+
+    clear_ld_cache()
+    spec = prepare_spectral_ld(R_csr, n_threads=2)
+    assert spec.is_lanczos
+    r_sp = apsidal.finemap(z, R_csr, n_threads=2)
+    clear_ld_cache()
+    r_dn = apsidal.finemap(z, Rr, n_threads=2)
+    assert len(r_sp.credible_sets) == len(r_dn.credible_sets) == 6
+    assert float(np.max(np.abs(r_sp.pip - r_dn.pip))) < 0.01
+
+    perm = np.random.default_rng(999).permutation(p)
+    sgn = np.random.default_rng(998).choice([-1.0, 1.0], p)
+    zp = (z * sgn)[perm]
+    Rp = sp.csr_matrix((Rr * np.outer(sgn, sgn))[np.ix_(perm, perm)])
+    clear_ld_cache()
+    r_p = apsidal.finemap(zp, Rp, n_threads=2)
+    inv = np.argsort(perm)
+    assert float(np.max(np.abs(r_p.pip[inv] - r_sp.pip))) < 1e-10
+
+
+def test_v010_r2_linear_operator_full_rank_no_trim_ties_crash():
+    # Full-rank LinearOperator at p=2,600 finishes cleanly via exact dense crossover without _trim_ties IndexError.
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import aslinearoperator
+    from apsidal._spectral import clear_ld_cache
+
+    p = 2600
+    bw = 10
+    rho = 0.80
+    offs = list(range(-bw, bw + 1))
+    R = sp.diags([np.full(p - abs(k), rho ** abs(k)) for k in offs], offs, shape=(p, p), format="csr")
+    z = np.random.default_rng(42).normal(size=p) + 9.0 * R[:, p // 2].toarray().ravel()
+    clear_ld_cache()
+    r_lo = apsidal.finemap(z, aslinearoperator(R), n_threads=2)
+    clear_ld_cache()
+    r_dn = apsidal.finemap(z, R.toarray(), n_threads=2)
+    assert len(r_lo.credible_sets) == len(r_dn.credible_sets)
+    assert float(np.max(np.abs(r_lo.pip - r_dn.pip))) < 1e-10
+
+    # Bonus PR #20 catch: 400-variant banded LinearOperator with alternating allele sign flips (crashed _trim_ties on main)
+    p4 = 400
+    R4 = sp.diags([np.full(p4 - abs(k), 0.80 ** abs(k)) for k in offs], offs, shape=(p4, p4), format="csr")
+    sgn4 = np.where(np.arange(p4) % 2 == 0, 1.0, -1.0)
+    R4_flip = sp.diags(sgn4) @ R4 @ sp.diags(sgn4)
+    z4 = np.random.default_rng(400).standard_normal(p4) + 8.0 * (R4_flip[:, 200].toarray().ravel())
+    clear_ld_cache()
+    r4_lo = apsidal.finemap(z4, aslinearoperator(R4_flip), n_threads=2)
+    clear_ld_cache()
+    r4_dn = apsidal.finemap(z4, R4_flip.toarray(), n_threads=2)
+    assert float(np.max(np.abs(r4_lo.pip - r4_dn.pip))) < 1e-10
+
+
+def test_v010_r2_wideband_golub_meurant_no_256_cliff():
+    # Golub-Meurant quadrature stopping converges early on wide-band LD (avg_d > 256) with C++/Py parity.
+    import scipy.sparse as sp
+    from apsidal._spectral import _local_lanczos_python, _prepare_lanczos_ld, clear_ld_cache
+
+    p = 700
+    bw = 150
+    rho = 0.97
+    offs = list(range(-bw, bw + 1))
+    R = sp.diags(
+        [np.full(p - abs(k), (rho ** abs(k)) * (1.0 - abs(k) / (bw + 1.0))) for k in offs],
+        offs,
+        shape=(p, p),
+        format="csr",
+    )
+    assert R.nnz / p > 256.0
+    clear_ld_cache()
+    spec_nat = _prepare_lanczos_ld(R, np.zeros(p, dtype=bool), np.asarray(R.multiply(R).sum(axis=1)).ravel(), n_threads=2)
+    med_m = float(np.median(np.sum(spec_nat._lanczos["loc_w"] > 0.0, axis=1)))
+    assert med_m <= 16.0, f"Expected Golub-Meurant early stop <= 16, got {med_m}"
+    th_py, w_py = _local_lanczos_python(R, max_m=48, s_probe=0.05, tol_res=1e-3)
+    f_eval = lambda t: (t * t) / np.maximum(0.05 + t, 1e-12)
+    a_nat = np.sum(spec_nat._lanczos["loc_w"] * f_eval(spec_nat._lanczos["loc_th"]), axis=1)
+    a_py = np.sum(w_py * f_eval(th_py), axis=1)
+    assert float(np.max(np.abs(a_nat - a_py))) < 1e-11
+
+
+def test_v010_r3_flips_outliers_2828_2829():
+    # Sparse Lanczos uses robust Student-t noise init + local_mismatch_scale coloc cleaning + dense diagnostics keys.
+    import scipy.sparse as sp
+    from apsidal._spectral import clear_ld_cache
+
+    def _panel(p: int, seed: int, n: int) -> np.ndarray:
+        g = np.random.default_rng(seed)
+        r = np.where(g.random(p) < 0.12, g.uniform(0.0, 0.3, p), g.uniform(0.75, 0.995, p))
+        X = np.empty((n, p))
+        X[:, 0] = g.normal(size=n)
+        for j in range(1, p):
+            X[:, j] = r[j] * X[:, j - 1] + np.sqrt(1.0 - r[j] ** 2) * g.normal(size=n)
+        f = g.uniform(0.05, 0.5, p)
+        H = (X > np.array([np.quantile(X[:, j], 1.0 - f[j]) for j in range(p)])).astype(float)
+        return (H - H.mean(0)) / H.std(0)
+
+    def _band(H: np.ndarray, bw: int = 12) -> np.ndarray:
+        p_b = H.shape[1]
+        idx = np.arange(p_b)
+        R = H.T @ H / len(H) * np.clip(1.0 - np.abs(idx[:, None] - idx) / (bw + 1.0), 0.0, 1.0)
+        np.fill_diagonal(R, 1.0)
+        return R
+
+    p = 2829
+    seed = 2490
+    H = _panel(p, seed, 4000)
+    Rt = _band(H)
+    Rr = _band(_panel(p, seed, 300))
+    Rsp = sp.csr_matrix(Rr)
+    g = np.random.default_rng(seed + 1)
+    c1 = g.choice(np.arange(50, p - 50), 3, replace=False)
+    z1 = Rt[:, c1] @ (g.uniform(8.0, 16.0, 3) * g.choice([-1.0, 1.0], 3)) + H.T @ g.normal(size=4000) / (4000.0 ** 0.5)
+    z1[g.choice(np.flatnonzero(np.abs(z1) > 4.0), 3, replace=False)] *= -1.0
+    z1[g.choice(p - 1, 2, replace=False)] += 12.0
+
+    clear_ld_cache()
+    r29 = apsidal.finemap(z1, Rsp, n_threads=2)
+    clear_ld_cache()
+    r28 = apsidal.finemap(z1[:-1], Rsp[:-1][:, :-1], n_threads=2)
+    clear_ld_cache()
+    rdn = apsidal.finemap(z1, Rr, n_threads=2)
+    assert sorted(sorted(x["indices"]) for x in r29.credible_sets) == sorted(sorted(x["indices"]) for x in r28.credible_sets)
+    assert sorted(sorted(x["indices"]) for x in r29.credible_sets) == sorted(sorted(x["indices"]) for x in rdn.credible_sets)
+    assert float(np.max(np.abs(r29.pip - rdn.pip))) < 0.01
+    for req_k in ("n_flagged_flip", "n_flagged_outlier", "s_rob_loo", "sigma2_rob_init", "max_prior_var"):
+        assert req_k in r29.diagnostics, f"Missing diagnostics key {req_k}"
+
+    # Coloc with flips + outliers across 2,828 -> 2,829
+    z2 = Rt[:, c1] @ (g.uniform(8.0, 16.0, 3) * g.choice([-1.0, 1.0], 3)) + H.T @ g.normal(size=4000) / (4000.0 ** 0.5)
+    z2[g.choice(np.flatnonzero(np.abs(z2) > 4.0), 2, replace=False)] *= -1.0
+    z2[g.choice(p - 1, 2, replace=False)] += 12.0
+    clear_ld_cache()
+    c29 = apsidal.coloc(z1, z2, Rsp, n_threads=2)
+    clear_ld_cache()
+    c28 = apsidal.coloc(z1[:-1], z2[:-1], Rsp[:-1][:, :-1], n_threads=2)
+    assert abs(c29.pp_h4 - c28.pp_h4) < 0.25 and abs(c29.pp_h3 - c28.pp_h3) < 0.25
+
+
+def test_v010_r3_linear_operator_large_fullrank_bounded():
+    # Full-rank LinearOperator at p >= 32,768 fails fast with ValueError instead of unbounded rank doubling.
+    import pytest
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import LinearOperator, aslinearoperator
+    from apsidal._spectral import clear_ld_cache
+
+    p = 33000
+    offs = list(range(-5, 6))
+    R = sp.diags([np.full(p - abs(k), 0.70 ** abs(k)) for k in offs], offs, shape=(p, p), format="csr")
+    z = np.random.default_rng(123).standard_normal(p)
+    clear_ld_cache()
+    with pytest.raises(ValueError, match="High-rank LinearOperator"):
+        apsidal.finemap(z, aslinearoperator(R), n_threads=2)
+
+    # Low-rank LinearOperator (rank 8) at p = 33,000 still succeeds cleanly!
+    rng = np.random.default_rng(124)
+    X = rng.standard_normal((8, p))
+    X -= X.mean(axis=0, keepdims=True)
+    X /= np.maximum(np.linalg.norm(X, axis=0, keepdims=True), 1e-12)
+    lo_lr = LinearOperator((p, p), matvec=lambda v: X.T @ (X @ v), rmatvec=lambda v: X.T @ (X @ v),
+                           matmat=lambda M: X.T @ (X @ M), dtype=np.float64)
+    clear_ld_cache()
+    res_lr = apsidal.finemap(z, lo_lr, n_threads=2)
+    assert res_lr.pip.shape == (p,)
+
+
+def test_v010_r4_linear_operator_repeated_blocks_and_uncorrelated():
+    # Repeated-block & uncorrelated LinearOperator must NOT falsely trigger exact_rank on positive ties!
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import aslinearoperator
+    from apsidal._spectral import clear_ld_cache
+
+    # (a) 100 repeated 10-SNP AR(1) blocks (p=1,000) with 2 flipped alleles
+    ix = np.arange(10)
+    B10 = 0.85 ** np.abs(ix[:, None] - ix[None, :])
+    R_rep = sp.block_diag([sp.csr_matrix(B10)] * 100, format="csr")
+    Rd_rep = R_rep.toarray()
+    rng = np.random.default_rng(701)
+    ev, U = np.linalg.eigh(B10)
+    L10 = U * np.sqrt(np.maximum(ev, 0.0))[None, :]
+    z = np.concatenate([L10 @ rng.standard_normal(10) for _ in range(100)])
+    z[:10] += 10.0 * B10[:, 3]
+    z[50:60] -= 9.0 * B10[:, 6]
+    z[4] *= -1.0
+    z[55] *= -1.0
+    clear_ld_cache()
+    r_lo = apsidal.finemap(z, aslinearoperator(R_rep), n_threads=2)
+    clear_ld_cache()
+    r_dn = apsidal.finemap(z, Rd_rep, n_threads=2)
+    assert sorted(sorted(c["indices"]) for c in r_lo.credible_sets) == sorted(sorted(c["indices"]) for c in r_dn.credible_sets)
+    assert float(np.max(np.abs(r_lo.pip - r_dn.pip))) < 1e-6
+
+    # (b) 120 coupled + 900 uncorrelated variants (eigenvalue 1.0 multiplicity 900)
+    R_cpl = sp.block_diag([sp.csr_matrix(B10)] * 12 + [sp.eye(900, format="csr")], format="csr")
+    Rd_cpl = R_cpl.toarray()
+    z2 = np.concatenate([L10 @ rng.standard_normal(10) for _ in range(12)] + [rng.standard_normal(900)])
+    z2[:10] += 9.0 * B10[:, 2]
+    clear_ld_cache()
+    r2_lo = apsidal.finemap(z2, aslinearoperator(R_cpl), n_threads=2)
+    clear_ld_cache()
+    r2_dn = apsidal.finemap(z2, Rd_cpl, n_threads=2)
+    assert sorted(sorted(c["indices"]) for c in r2_lo.credible_sets) == sorted(sorted(c["indices"]) for c in r2_dn.credible_sets)
+    assert float(np.max(np.abs(r2_lo.pip - r2_dn.pip))) < 1e-6
+
+
+def test_v010_r4_tql_zero_r_and_structured_fuzz():
+    # C++ implicit QL tql_first_row must track early exit explicitly (not r == 0.0 after normal loop end).
+    import scipy.sparse as sp
+    from apsidal._spectral import clear_ld_cache, prepare_spectral_ld
+
+    B4 = np.array([
+        [1.0, -0.5, 0.3, -0.5],
+        [-0.5, 1.0, -0.1, 0.5],
+        [0.3, -0.1, 1.0, 0.0],
+        [-0.5, 0.5, 0.0, 1.0],
+    ], dtype=np.float64)
+    p_b = 2900
+    offs = list(range(-5, 6))
+    R_b = sp.diags([np.full(p_b - abs(k), 0.70 ** abs(k)) for k in offs], offs, shape=(p_b, p_b), format="csr")
+    R_tot = sp.block_diag([sp.csr_matrix(B4), R_b], format="csr")
+    rng = np.random.default_rng(702)
+    z = rng.standard_normal(p_b + 4)
+    z[:4] += 10.0 * B4[:, 3]
+
+    clear_ld_cache()
+    r_nat = apsidal.finemap(z, R_tot, backend="auto", n_threads=2)
+    clear_ld_cache()
+    r_py = apsidal.finemap(z, R_tot, backend="numpy", n_threads=2)
+    assert float(np.max(np.abs(r_nat.pip - r_py.pip))) < 1e-8
+    assert sorted(sorted(c["indices"]) for c in r_nat.credible_sets) == sorted(sorted(c["indices"]) for c in r_py.credible_sets)
+
+    # Structured coarse-rounded tridiagonal fuzz: native local Lanczos must match pure Python <= 1e-11
+    for sd in range(10):
+        g = np.random.default_rng(710 + sd)
+        blocks = []
+        for _ in range(12):
+            A = np.round(g.uniform(-1.0, 1.0, (4, 6)), 1)
+            G = A @ A.T
+            d = np.sqrt(np.maximum(np.diag(G), 1e-6))
+            C = np.round(G / np.outer(d, d), 1)
+            np.fill_diagonal(C, 1.0)
+            blocks.append(sp.csr_matrix(C))
+        R_fz = sp.block_diag(blocks, format="csr")
+        clear_ld_cache()
+        sp_nat = prepare_spectral_ld(R_fz, n_threads=2)
+        indptr = np.ascontiguousarray(R_fz.indptr, dtype=np.int32)
+        indices = np.ascontiguousarray(R_fz.indices, dtype=np.int32)
+        data = np.ascontiguousarray(R_fz.data, dtype=np.float64)
+        from apsidal._spectral import _local_lanczos_python
+        from apsidal._native import csr_local_lanczos
+        th_p, w_p = _local_lanczos_python(R_fz, max_m=24, s_probe=0.05, tol_res=1e-3)
+        res_c = csr_local_lanczos(data, indices, indptr, R_fz.shape[0], 24, 0.05, 1e-3, 2)
+        if res_c is not None:
+            th_c, w_c = res_c[0], res_c[1]
+            d_p = np.sum(w_p / np.maximum(0.05 + np.maximum(th_p, 0.0), 1e-12), axis=1)
+            d_c = np.sum(w_c / np.maximum(0.05 + np.maximum(th_c, 0.0), 1e-12), axis=1)
+            assert float(np.max(np.abs(d_p - d_c))) < 1e-10
+
+
+def test_v010_r4_linear_operator_rank100_at_33k_succeeds():
+    # Low-rank LinearOperator of rank >= 64 (e.g. rank 100) at p = 33,000 must succeed matching FactoredLD!
+    from scipy.sparse.linalg import LinearOperator
+    from apsidal._spectral import FactoredLD, clear_ld_cache
+
+    p = 33000
+    rng = np.random.default_rng(703)
+    X = rng.standard_normal((100, p))
+    X -= X.mean(axis=0, keepdims=True)
+    X /= np.maximum(np.linalg.norm(X, axis=0, keepdims=True), 1e-12)
+    z = rng.standard_normal(p) + 10.0 * (X.T @ X[:, 1234])
+    lo = LinearOperator((p, p), matvec=lambda v: X.T @ (X @ v), rmatvec=lambda v: X.T @ (X @ v),
+                        matmat=lambda M: X.T @ (X @ M), dtype=np.float64)
+    fld = FactoredLD(X * (100.0 ** 0.5))
+    clear_ld_cache()
+    r_lo = apsidal.finemap(z, lo, n_threads=2)
+    clear_ld_cache()
+    r_fl = apsidal.finemap(z, fld, n_threads=2)
+    assert float(np.max(np.abs(r_lo.pip - r_fl.pip))) < 1e-5
+
+
+def test_v010_r5_linear_operator_rank512_vs_513_at_33k():
+    # Exact boundary at p = 33,000: rank 512 (513-person panel) succeeds; rank 513 raises ValueError.
+    # Run in an isolated child process so large p=33,000 x 513 subspace buffers never inflate parent ru_maxrss.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (
+        "import numpy as np, apsidal; "
+        "from scipy.sparse.linalg import LinearOperator; "
+        "from apsidal._spectral import FactoredLD, clear_ld_cache, prepare_spectral_ld; "
+        "p = 33000; rng = np.random.default_rng(705); "
+        "X512 = rng.standard_normal((513, p)); X512 -= X512.mean(axis=0, keepdims=True); "
+        "X512 /= np.maximum(np.linalg.norm(X512, axis=0, keepdims=True), 1e-12); "
+        "lo512 = LinearOperator((p, p), matvec=lambda v: X512.T @ (X512 @ v), rmatvec=lambda v: X512.T @ (X512 @ v), "
+        "matmat=lambda M: X512.T @ (X512 @ M), dtype=np.float64); "
+        "z = rng.standard_normal(p) + 10.0 * (X512.T @ X512[:, 2345]); "
+        "clear_ld_cache(); r512 = apsidal.finemap(z, lo512, n_threads=2); "
+        "clear_ld_cache(); rf512 = apsidal.finemap(z, FactoredLD(X512 * (513.0 ** 0.5)), n_threads=2); "
+        "assert float(np.max(np.abs(r512.pip - rf512.pip))) < 1e-5; "
+        "del X512, lo512, r512, rf512; clear_ld_cache(); "
+        "X513 = rng.standard_normal((514, p)); X513 -= X513.mean(axis=0, keepdims=True); "
+        "X513 /= np.maximum(np.linalg.norm(X513, axis=0, keepdims=True), 1e-12); "
+        "lo513 = LinearOperator((p, p), matvec=lambda v: X513.T @ (X513 @ v), rmatvec=lambda v: X513.T @ (X513 @ v), "
+        "matmat=lambda M: X513.T @ (X513 @ M), dtype=np.float64); "
+        "raised = False\n"
+        "try:\n"
+        "    prepare_spectral_ld(lo513, n_threads=2)\n"
+        "except ValueError as e:\n"
+        "    assert 'High-rank LinearOperator' in str(e); raised = True\n"
+        "assert raised\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(Path(apsidal.__file__).resolve().parents[1])] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"Child failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+
+
+def test_v010_r6_nearsingular_banded_flip_repair():
+    # Near-singular PSD banded LD (8-12% eigenvalues < 0.01) with planted allele flips must not diverge
+    # or jump across p=2,828 -> 2,829 (exact 48-step Gauss-Stieltjes repair diagonal refinement).
+    import scipy.sparse as sp
+    from apsidal._spectral import clear_ld_cache
+
+    def _ma_ld(p_m: int, w_m: int, rng_m: np.random.Generator):
+        rows, cols, vals = [], [], []
+        r = rng_m.uniform(0.6, 1.0, size=(p_m, w_m + 1))
+        for k in range(w_m + 1):
+            rows.append(np.arange(p_m))
+            cols.append(np.arange(p_m) + k)
+            vals.append(r[:, k])
+        B = sp.coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(p_m, p_m + w_m)).tocsr()
+        nr = np.sqrt(np.asarray(B.multiply(B).sum(1)).ravel())
+        B = sp.diags(1.0 / nr) @ B
+        return B.tocsr(), (B @ B.T).tocsr()
+
+    p = 2829
+    rng = np.random.default_rng(302)  # w=3, seed=2 (gave 10 false sets & dPIP=1.0 on 9a7156c1!)
+    B, A = _ma_ld(p, 3, rng)
+    e = B @ rng.normal(size=B.shape[1])
+    b = np.zeros(p)
+    idx = rng.choice(p - 60, 4, replace=False) + 20
+    b[idx] = rng.choice([-1.0, 1.0], 4) * rng.uniform(7.0, 14.0, 4)
+    z = A @ b + e
+    big = np.flatnonzero(np.abs(z[:2800]) > 3.5)
+    fl = rng.choice(big, 2, replace=False)
+    z[fl] *= -1.0
+
+    clear_ld_cache()
+    r28 = apsidal.finemap(z[:2828], A[:2828][:, :2828].tocsr(), n_threads=2)
+    clear_ld_cache()
+    r29 = apsidal.finemap(z, A, n_threads=2)
+    assert len(r29.credible_sets) == len(r28.credible_sets) == 4
+    assert float(np.max(np.abs(r28.pip - r29.pip[:2828]))) < 1e-3
+    assert sorted(np.flatnonzero(r29.flip_prob > 0.5).tolist()) == sorted(fl.tolist())

@@ -1,6 +1,6 @@
-# APSIDAL v0.9.0 — C3 Constant-Cliff Audit (`2,742 -> 2,827` literals; `20` open rows + `3` accepted declared priors)
+# APSIDAL C3 Constant-Cliff Audit (`v0.10.0`, `3,918` Python AST Numeric Literals)
 
-> **Historical `v0.5.0` snapshot (see `v0.9.0` section below for current state):** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
+> **Historical `v0.5.0` snapshot (see `v0.10.0` section below for current state):** AST literals `2,141 -> 2,233` (`+92` vs `v0.4.1`); **`9` open `CLIFF/HEURISTIC` rows** (down from `11` in `v0.4.1` and `13` in `v0.3.1`: both `#9 tol_q` and `#11 _coloc.py:304` `k_top = 2048 -> 512` eliminated!) + `3` accepted declared priors (see [v0.5.0 Update](#eliminated-in-v050) below; Sections A–B retain the historical baseline with updated line citations).
 
 - **Repository / Base SHA:** `openevidence/apsidal` @ `16e3faa` (`v0.2.0`, 9 Python files, 1 C++20 file)
 - **Inventory totals (AST):** 2 Python named constants, 0 C++ named constants, 303 Python inline non-trivial literals (305 Python total), plus 2 distinct non-trivial C++ literals (`1e-12`, `1e-3`) and 12 skipped small-integer/`0.5` algorithmic literals inspected manually.
@@ -333,9 +333,9 @@ AST scan of `src/apsidal/*.py`: `2,742` numeric literals (`2,664 -> 2,742`, `+78
 | 6 | `_spectral.py:1157,1173,1178,1187` | Sparse adaptive `k_init = 64`, `1.05` flat-spectrum ratio (`n_cpl > 2,828`) | OPEN |
 | 7 | `_spectral.py:1540` | `tol_null = max(1e-5 * lam_max, max(0, -lam_min_raw))` | OPEN |
 | 8 | `_spectral.py:1945,1964,2145` | Student-`t` Phase-1 `nu = 3` (`4.0 * log1p`) | OPEN |
-| 9 | `_finemap.py:483` | Repair mismatch floor `s_min = 2e-3` | OPEN |
+| 9 | `_finemap.py:483` | Repair mismatch floor `s_min = 2e-3` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
 | 10 | `_finemap.py:723` | Repair tagging threshold `p_diag * sigma2 > 1.4` | OPEN |
-| 11 | `_finemap.py:629` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | OPEN |
+| 11 | `_finemap.py:629` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
 | 12 | `_finemap.py:727` | Repair posterior activation threshold `0.5` | OPEN |
 | 13 | `_finemap.py:1573` | Drop-and-refit correlation mask thresholds `(0.90, 0.70)` | OPEN |
 | 14 | `_finemap.py:1335` | Growth re-sweep schedule `len(alphas) <= 6 or len % 2 == 0` | OPEN |
@@ -375,9 +375,9 @@ AST scan of `src/apsidal/*.py`: `2,827` numeric literals (`2,742 -> 2,827`, `+68
 | 6 | `_spectral.py:1159,1175,1180,1189` | Sparse adaptive `k_init = 64`, `1.05` flat-spectrum ratio (`n_cpl > 2,828`) | OPEN |
 | 7 | `_spectral.py:1542` | `tol_null = max(1e-5 * lam_max, max(0, -lam_min_raw))` | OPEN |
 | 8 | `_spectral.py:1948,1967,2148` | Student-`t` Phase-1 `nu = 3` (`4.0 * log1p`) | OPEN |
-| 9 | `_finemap.py:483` | Repair mismatch floor `s_min = 2e-3` | OPEN |
+| 9 | `_finemap.py:483` | Repair mismatch floor `s_min = 2e-3` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
 | 10 | `_finemap.py:723` | Repair tagging threshold `p_diag * sigma2 > 1.4` | OPEN |
-| 11 | `_finemap.py:629` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | OPEN |
+| 11 | `_finemap.py:629` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
 | 12 | `_finemap.py:727` | Repair posterior activation threshold `0.5` | OPEN |
 | 13 | `_finemap.py:1579` | Drop-and-refit correlation mask thresholds `(0.90, 0.70)` | OPEN |
 | 14 | `_finemap.py:1341` | Growth re-sweep schedule `len(alphas) <= 6 or len % 2 == 0` | OPEN |
@@ -393,3 +393,55 @@ AST scan of `src/apsidal/*.py`: `2,827` numeric literals (`2,742 -> 2,827`, `+68
 |---|---|---|---|
 | `_finemap.py` (`post_c0`) | `dd / dv <= 1e-12` skip guard | `INFRA/TILE` | Float64 exact zero-variance skip preserving `FactoredLD == dense` to `<= 1e-11`. |
 | `_link.py:16` (PR #16) | `_CHUNK_ROWS = 4096` | `INFRA/TILE` | Chunked matrix/table reduction tile size; outputs are identical across 4,095, 4,096, 4,097, and 8,193 rows. |
+
+
+---
+
+## v0.10.0 Update (Former Row `#6` `1.05` Eliminated; 5 New Sparse Bounds Opened -> `24` Open Cliffs + `3` Accepted Declared Priors)
+
+- **Source & literal audit (`PRE_BUMP_SHA = f55e7fee1d4985624ea6c038bd2ea09101889d3475a9abb665ea250540155fdc`, `POST_BUMP_SHA = 4c91d0efbfc3a826ef2e1320d527fae3d03275795c6a1bcba00ce286adde89d2`):** Python AST numeric literals `2,827 -> 3,918` (`+1,091`, including community PR #20 `r_sq_matmat` + connected-component / full-spectrum Lanczos / exact 48-step Gauss-Stieltjes repair refinement / Student-t robust Lanczos init / zero-new-cliff edge fixes). Former Row `#6` (`1.05` `flat_tail`/`flat_spectrum`) has `0` code occurrences (ELIMINATED); five new sparse convergence/depth/cluster bounds (`k >= 5`, `max_size = 512, max_hops = 12`, `s_probe = 0.05, tol_res = 1e-3`, `max_m_ref = 48`, and `M_global = 72`) are honestly tracked as open Rows `#20`–`#24` after `0.5x / 2x` perturbation sweeps.
+- **24 open cliffs (`+4` net vs `v0.9.0`: `-1` `1.05` cliff eliminated, `+5` new sparse bounds opened) + `3` accepted declared priors on standalone `coloc()`:**
+
+| # | File & Line | Constant / Role | Status |
+|---:|---|---|---|
+| 1 | `_coloc.py:68` | Coloc `p1` clip `[1e-3, 0.25]` | OPEN |
+| 2 | `_finemap.py:965,1003`, `_multi.py:168,216` | Posterior-weighted off-diagonal coherence `min_purity = 0.5` (`math.fsum` quadratic) | OPEN |
+| 3 | `_finemap.py:1535,2721`, `_multi.py:468` | Component-entry threshold `lbf_enter = 0.5` | OPEN |
+| 4 | `_link.py:286-287,483` | Distance prior scale `d0 = 10_000.0` and exponent `decay = 0.75` | OPEN |
+| 5 | `_link.py:291-292` | Coding / exon prior weights `log_coding = 3.5`, `log_exon = 1.2` | OPEN |
+| 6 | `_spectral.py:1662,2581` | Spectral nullspace tolerance `tol_null = max(1e-5 * lam_max, max(0, -lam_min_raw))` | OPEN |
+| 7 | `_spectral.py:2987,3006,3166,3187,3321,3335,3415` | Student-`t` Phase-1 degrees of freedom `nu = 3` (`4.0 * log1p`) | OPEN |
+| 8 | `_finemap.py:487,1628` | Repair mismatch floor `s_min = 2e-3` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
+| 9 | `_finemap.py:727,1755,1773` | Repair tagging threshold `p_diag * sigma2 > 1.4` | OPEN |
+| 10 | `_finemap.py:633,634,1169,1750,1751` | Flip / outlier prior floors `pi_f = pi_o = 0.002` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
+| 11 | `_finemap.py:731,1852` | Repair posterior activation threshold `0.5` | OPEN |
+| 12 | `_finemap.py:2349,2787,2796` | Drop-and-refit correlation mask thresholds `(0.90, 0.70)` | OPEN |
+| 13 | `_finemap.py:1369,2223` | Multi-component growth backfit schedule `len(alphas) <= 6 or len % 2 == 0` | OPEN |
+| 14 | `_finemap.py:3226` | Annotation EM inner pass schedule `range(2)` / max `4` passes | OPEN |
+| 15 | `_link.py:430,448,462` | V2G GRN / DE `clip(1.0) + log1p` evidence scaling | OPEN |
+| 16 | `_spectral.py:1959,2387`, `_finemap.py:209,1574` | Isolated-variant partition `iso_mask <= 1e-12` & `sum(cpl) >= 4` | OPEN |
+| 17 | `_multi.py:66` | Multi-ancestry smooth `v_mle` denominator `ap * ap + 1e-6 * a_col_max^2` | OPEN |
+| 18 | `_spectral.py:1848,1849,3462,3501,3502`, `apsidal_core.cpp:912,913` | Fisher-orthogonal shrink coefficient `0.5` in `-expm1(-0.5 * w_pos * orth)` | OPEN |
+| 19 | `_spectral.py:1687,1688,2474,2489,2525,2924,2931,2935,2967`, `_finemap.py:1313,2031,2064,2840,2907`, `_reference.py:104,114,121`, `apsidal_core.cpp:164` | Stieltjes-derivative basis scale factor `4.0` in `4 * lam / (1 + lam)^2` (`u in [0, 1]`) | OPEN |
+| 20 | `apsidal_core.cpp:1803`, `_spectral.py:1474` | Local Lanczos minimum Golub-Meurant step guard `k >= 5` (6 steps) | OPEN |
+| 21 | `_finemap.py:2461` | Local-BFS per-mode `post_c0` cluster bound `max_size = 512, max_hops = 12` | OPEN |
+| 22 | `_spectral.py:1474,1548,1549`, `apsidal_core.cpp:1803` | Golub-Meurant local Lanczos early-stop probe `s_probe = 0.05`, `tol_res = 1e-3` (`0.001`) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
+| 23 | `_finemap.py:1642`, `_spectral.py:1547` | 48-step local Lanczos depth group (`max_m_ref = 48`, `max_m = 48`) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
+| 24 | `_finemap.py:1536` | Global Lanczos operator apply depth `M_global = 72` | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN**) |
+
+- **New / updated `v0.10.0` infrastructure & `HARMLESS_FLAT` entries:**
+
+| File & Line | Literal(s) | Classification | Evidence / Justification |
+|---|---|---|---|
+| `_spectral.py:163,1432` | `tile = 512` (PR #20 `FactoredLD.r_sq_matmat` + `_local_lanczos_python`) | `INFRA/TILE` (`EXEMPT`) | Pure memory-tiling chunk size; bit-exact algebra independent of tile width (`0.00e+00` dPP_H4 vs dense). |
+| `_spectral.py:29,2027,2035` | `_SPARSE_DENSE_EIGH_MAX_BYTES = 64 MB`, flop crossover `2 * n^3` vs `10 * n * 40 * min(nnz, 40 * d^2)` | `INFRA/TILE` (`EXEMPT`) | Hardware RAM/flop crossover; `avg_d > 256` cap removed; sparse Lanczos matches dense on `59/60` mismatched loci (`17 vs 17` false, `336 vs 335` true) and `4/4` banded `p=3,600` (`0.0372` `orig`, `0.0566` `r2seeds`). |
+| `_finemap.py:1839`, `_finemap.py:1923` | First-pass `(fp + op >= 0.05)` and second-pass `t^2 > 25.0` repair refinement triggers, chunk `32` | `HARMLESS_FLAT` (`EXEMPT`) | Both triggers tested at `0.5x / 2x` on 36 near-singular flipped loci: `0/36` CS changes at `0.5x` and `0/36` at `2x` (`max_m_ref = 48` tracked separately as open Row `#23`). |
+| `_spectral.py:2208,2242,2255` | `k_cur >= max(64, n_cpl // 8)`, `bs_lo = 64`, `k_max_lo = 512` (exact Schur-Horn trace bound + `512 -> 513` step at `p >= 32,768`) | `INFRA/TILE` (`EXEMPT`) | `LinearOperator` exact BLAS-3 dense crossover (`0.0` vs dense at `p=2,500..3,600`); exact Schur-Horn bound allows low-rank panels up to rank 512 (inclusive) at `p >= 32,768` and fast-fails rank `>= 513`. |
+| `_finemap.py:2083,2130,2131,2137` | `max_M = 24`, `max_M = 48`, `256` atoms, `B = 48` | `HARMLESS_FLAT` (`EXEMPT`) | Discrete Stieltjes DOS compression and secondary Lanczos basis bounds: swept at `0.5x / 2x` on 48 loci (`0/48` CS changes each; `M_global = 72` tracked separately as open Row `#24`). |
+| `_finemap.py:2460,2502` | `1e-3` BFS seed cut, 2-hop boundary collar (`range(2)`) | `HARMLESS_FLAT` (`EXEMPT`) | Local-BFS seed threshold (`1e-4 / 1e-3 / 1e-2`) and boundary collar width (`0 / 1 / 2 / 4` hops): `0/12` CS changes on mismatched loci (collar max PIP shift `<= 0.15`, `0` set changes). |
+| `_finemap.py:1548` | `12` IRLS steps, `1e-8` rel tol | `INFRA/TILE` (`EXEMPT`) | Fixed-point Student-`t` `nu = 3` coordinate MLE convergence loop mirroring dense `nu = 3` (`_STUDENT_T3_GAUSS_SCALE`). |
+| `_finemap.py:487,712,1131,1158,1628,1718,1907,1997` | `2e-3` (`s_min`) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN** mirror) | Lanczos mirror of dense repair mismatch floor `s_min = 2e-3` (Row `#8`). |
+| `_finemap.py:634,1169,1751,1920` | `0.002` (`pi_f`/`pi_o`) | `CLIFF/HEURISTIC` (`ACCEPTED` — **OPEN** mirror) | Lanczos mirror of dense repair flip/outlier prior floor `0.002` (Row `#10`). |
+| `_finemap.py:1429,2275` | `max_diff = max(max_diff, 1e-2)` | `HARMLESS_FLAT` (`INFRA/TILE` mirror) | Lanczos mirror of dense convergence-guard bump forcing one extra sweep after component entry/prune. |
+| `_coloc.py:224,234,391,409,738` | `-0.95`, `0.95` | `HARMLESS_FLAT` (`INFRA/TILE` mirror) | Lanczos `coloc()` overlap correlation clip mirroring dense `[-0.95, 0.95]`. |
+| `_finemap.py:635,1752,1919` | `0.02` | `HARMLESS_FLAT` (`INFRA/TILE` mirror) | Lanczos repair `pi_c` cap mirroring dense `min(0.02, 2.0 / p)`. |
