@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.10.0"
+    assert apsidal.__version__ == "0.11.0"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -3033,8 +3033,8 @@ def test_v010_r2_lanczos_post_c0_mismatch_parity():
     g = np.random.default_rng(11)
     b = np.zeros(p)
     b[g.choice(p, 6, replace=False)] = g.uniform(15.0, 35.0, 6) * g.choice([-1.0, 1.0], 6)
-    ev, U = np.linalg.eigh(Rt)
-    z = Rt @ b + U @ (np.sqrt(np.maximum(ev, 0.0)) * g.normal(size=p))
+    L = np.linalg.cholesky(Rt)
+    z = Rt @ b + L @ g.normal(size=p)
     R_csr = sp.csr_matrix(Rr)
 
     clear_ld_cache()
